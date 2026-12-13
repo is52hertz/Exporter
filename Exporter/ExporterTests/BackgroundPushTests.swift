@@ -245,6 +245,321 @@ struct BackgroundPushTests {
         fixture.expectProgress(advanced: false, receipt: nil)
     }
 
+    // MARK: 分页、整轮期限、读取状态
+
+    @Test func secondPageFailureResumesFromSecondPageWithoutResendingFirst() async throws {
+        let fixture = try Fixture()
+        fixture.pageSize = 3
+        fixture.pages = [fixture.pageSamples(1, count: 3), fixture.pageSamples(2, count: 3), fixture.pageSamples(3, count: 2)]
+        fixture.failSendContaining = "\"page2-"
+
+        await fixture.notify()?.value
+
+        #expect(fixture.sentPages == ["page1", "page2"])
+        #expect(fixture.events == ["fetch", "send", "commit", "attempt", "fetch", "send", "attempt", "report", "complete"])
+        #expect(fixture.backgroundAnchor(is: 6), "只保存收到成功响应的第一页的进度")
+        #expect(fixture.notices == [.notConfirmed])
+        #expect(fixture.settings.lastSendAttempt?.outcome == .failure(httpStatus: 413))
+        #expect(fixture.fetchLimits == [3, 3])
+
+        fixture.failSendContaining = nil
+        await fixture.notify()?.value
+
+        #expect(fixture.sentPages == ["page1", "page2", "page2", "page3"], "第一页不重发，从第二页继续")
+        #expect(fixture.backgroundAnchor(is: 8))
+        #expect(fixture.notices == [.notConfirmed, .success(sampleCount: 5, destination: .primary)])
+        #expect(fixture.settings.lastSendAttempt?.outcome == .success(sampleCount: 5, destination: .primary))
+        #expect(fixture.events.filter { $0 == "complete" }.count == 2)
+    }
+
+    @Test func pagesAreBoundedAndEachCommitsOnlyItself() async throws {
+        let fixture = try Fixture()
+        fixture.pageSize = 2
+        fixture.pages = [fixture.pageSamples(1, count: 2), fixture.pageSamples(2, count: 2), fixture.pageSamples(3, count: 1)]
+        var anchorsAtSend: [Bool] = []
+        fixture.onSend = { [unowned fixture] in
+            // 发送第 n 页时，后台进度仍停在前 n-1 页。
+            anchorsAtSend.append(fixture.backgroundAnchor(is: 5 + anchorsAtSend.count))
+        }
+
+        await fixture.notify()?.value
+
+        #expect(fixture.sentPages == ["page1", "page2", "page3"])
+        #expect(anchorsAtSend == [true, true, true])
+        #expect(fixture.events.filter { $0 == "commit" }.count == 3)
+        #expect(fixture.backgroundAnchor(is: 8))
+        #expect(fixture.notices == [.success(sampleCount: 5, destination: .primary)], "一轮只安排一次通知")
+        #expect(fixture.events.last == "complete")
+    }
+
+    @Test(arguments: HangStage.allCases)
+    func hungStagePastDeadlineCompletesOnceWithoutLateCommit(stage: HangStage) async throws {
+        let fixture = try Fixture()
+        fixture.hang = stage
+        let worker = fixture.notify()
+        await fixture.gate.untilWaiting(1)
+        await fixture.deadlineControl.untilWaiting(1)
+        #expect(!fixture.events.contains("complete"), "期限前一直等待卡住的\(stage.rawValue)")
+
+        fixture.deadlineControl.expire(through: .now.advanced(by: .seconds(3600)))
+        await worker?.value
+
+        #expect(fixture.events.filter { $0 == "complete" }.count == 1, "期限到就收尾，不等卡住的工作")
+        let committedInTime = stage == .notification
+        #expect(fixture.events.contains("commit") == committedInTime)
+
+        // 卡住的工作在期限后才返回：不能再提交进度、写发送记录、记录读取状态，也不能再次结束回调。
+        let readsBefore = fixture.reads
+        fixture.gate.open()
+        await fixture.untilEvent(stage.lateEvent)
+        #expect(fixture.events.filter { $0 == "complete" }.count == 1)
+        #expect(fixture.events.filter { $0 == "commit" }.count == (committedInTime ? 1 : 0))
+        #expect(fixture.events.filter { $0 == "attempt" }.count == (committedInTime ? 1 : 0))
+        #expect(!fixture.events.contains("send") || stage == .network || committedInTime)
+        #expect(fixture.reads == readsBefore)
+        if committedInTime {
+            fixture.expectProgress(advanced: true, receipt: fixture.receipt)
+        } else {
+            fixture.expectProgress(advanced: false, receipt: nil)
+            #expect(fixture.notices.isEmpty)
+        }
+    }
+
+    @Test func roundDeadlineStartsAtTheEarliestWakeAndCoversTheWholeRound() async throws {
+        let fixture = try Fixture()
+        fixture.hang = .read
+        let before = ContinuousClock.now
+        let worker = fixture.notify()
+        await fixture.deadlineControl.untilWaiting(1)
+        let deadline = try #require(fixture.deadlineControl.requested.first)
+        #expect(deadline >= before.advanced(by: BackgroundPush.roundDeadline))
+        #expect(deadline <= ContinuousClock.now.advanced(by: BackgroundPush.roundDeadline))
+        #expect(BackgroundPush.roundDeadline == .seconds(25))
+        fixture.deadlineControl.expire(through: deadline)
+        await worker?.value
+        fixture.gate.open()
+        await fixture.untilEvent("late-read")
+        #expect(fixture.events == ["fetch", "complete", "late-read"])
+    }
+
+    @Test func wakeQueuedBehindHungRoundCompletesByItsOwnDeadline() async throws {
+        let fixture = try Fixture()
+        fixture.hang = .read
+        var completions = [0, 0]
+        let worker = fixture.push.notify { completions[0] += 1 }
+        await fixture.gate.untilWaiting(1)
+        await fixture.deadlineControl.untilWaiting(1)
+        let firstDeadline = try #require(fixture.deadlineControl.requested.first)
+        fixture.push.notify { completions[1] += 1 }
+
+        // 第一轮到期：只结束第一轮的回调；排队的唤醒开新一轮，期限按它自己的到达时间算。
+        fixture.deadlineControl.expire(through: firstDeadline)
+        await fixture.gate.untilWaiting(2)
+        await fixture.deadlineControl.untilWaiting(1)
+        #expect(completions == [1, 0])
+        let secondDeadline = try #require(fixture.deadlineControl.requested.last)
+        #expect(secondDeadline > firstDeadline)
+
+        fixture.deadlineControl.expire(through: secondDeadline)
+        await worker?.value
+        #expect(completions == [1, 1])
+        #expect(fixture.events == ["fetch", "fetch"])
+
+        fixture.gate.open()
+        await fixture.untilEvent("late-read")
+        while fixture.events.filter({ $0 == "late-read" }).count < 2 { await Task.yield() }
+        #expect(completions == [1, 1])
+        fixture.expectProgress(advanced: false, receipt: nil)
+    }
+
+    @Test func cancelDuringHungSendCompletesImmediatelyOnce() async throws {
+        let fixture = try Fixture()
+        fixture.hang = .network
+        var completions = 0
+        let worker = fixture.push.notify { completions += 1 }
+        await fixture.gate.untilWaiting(1)
+        fixture.push.cancel()
+        await worker?.value
+        #expect(completions == 1)
+        fixture.gate.open()
+        await fixture.untilEvent("late-send")
+        #expect(completions == 1)
+        fixture.expectProgress(advanced: false, receipt: nil)
+    }
+
+    @Test func persistentMetricReadFailureKeepsItsProgressAndSendsTheRest() async throws {
+        let fixture = try Fixture()
+        fixture.failedMetrics = [fixture.otherMetric]
+        await fixture.notify()?.value
+        #expect(fixture.events == ["fetch", "send", "commit", "attempt", "report", "complete"])
+        #expect(fixture.reads == [.partial(count: 1)])
+        #expect(fixture.settings.backgroundReadStatus.unreadable == .partial(count: 1))
+        #expect(fixture.settings.backgroundReadStatus.lastSuccessfulRead == nil)
+        fixture.expectProgress(advanced: true, receipt: fixture.receipt)
+
+        // 一直读不出：状态保持，不变成发送失败。
+        await fixture.notify()?.value
+        #expect(fixture.settings.backgroundReadStatus.unreadable == .partial(count: 1))
+        #expect(fixture.notices == [.success(sampleCount: 1, destination: .primary),
+                                    .success(sampleCount: 1, destination: .primary)])
+
+        fixture.failedMetrics = []
+        await fixture.notify()?.value
+        #expect(fixture.settings.backgroundReadStatus.unreadable == nil)
+        #expect(fixture.settings.backgroundReadStatus.lastSuccessfulRead != nil)
+    }
+
+    @Test(arguments: [false, true])
+    func wholeStoreUnreadableRecordsStateWithoutSendRecordThenRecovers(throwing: Bool) async throws {
+        let fixture = try Fixture()
+        let previous = SendAttempt(date: Date(timeIntervalSince1970: 123), origin: .manual,
+                                   outcome: .success(sampleCount: 4, destination: .primary))
+        fixture.settings.lastSendAttempt = previous
+        if throwing {
+            fixture.fetchError = HKError(.errorDatabaseInaccessible)
+        } else {
+            fixture.readMetricsOverride = []
+            fixture.failedMetrics = [try #require(HealthMetric(rawValue: "stepCount"))]
+            fixture.hasSamples = false
+        }
+
+        await fixture.notify()?.value
+
+        #expect(fixture.events == ["fetch", "complete"])
+        #expect(fixture.notices.isEmpty)
+        #expect(fixture.reads == [.all])
+        #expect(fixture.settings.backgroundReadStatus.unreadable == .all)
+        #expect(fixture.settings.backgroundReadStatus.lastSuccessfulRead == nil)
+        #expect(fixture.settings.lastSendAttempt == previous, "读不出不产生发送记录")
+        #expect(try fixture.restartSettings().lastSendAttempt == previous)
+        #expect(try fixture.restartSettings().backgroundReadStatus.unreadable == .all)
+        fixture.expectProgress(advanced: false, receipt: nil)
+
+        // 解锁后重试：读出来就清掉状态并照常推送。
+        fixture.fetchError = nil
+        fixture.readMetricsOverride = nil
+        fixture.failedMetrics = []
+        fixture.hasSamples = true
+        let before = Date()
+        await fixture.notify()?.value
+        #expect(fixture.reads == [.all, nil])
+        let status = try fixture.restartSettings().backgroundReadStatus
+        #expect(status.unreadable == nil)
+        #expect(try #require(status.lastSuccessfulRead) >= before)
+        fixture.expectProgress(advanced: true, receipt: fixture.receipt)
+    }
+
+    @Test func readStatusRecordingKeepsLastSuccessAndPersists() throws {
+        let suite = "BackgroundPushTests-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        #expect(settings.backgroundReadStatus == .initial)
+        #expect(!settings.backgroundReadStatus.needsAttention)
+        let success = Date(timeIntervalSince1970: 1_000)
+        settings.backgroundReadStatus.recordRead(nil, at: success)
+        settings.backgroundReadStatus.recordRead(.all, at: Date(timeIntervalSince1970: 2_000))
+        #expect(settings.backgroundReadStatus.lastSuccessfulRead == success)
+        #expect(settings.backgroundReadStatus.needsAttention)
+        settings.backgroundReadStatus.registrationFailed = true
+        let restarted = AppSettings(defaults: defaults)
+        #expect(restarted.backgroundReadStatus == settings.backgroundReadStatus)
+        #expect(restarted.lastSendAttempt == nil)
+    }
+
+    nonisolated enum HangStage: String, CaseIterable, Sendable {
+        case read, encode, network, notification
+
+        var lateEvent: String {
+            switch self {
+            case .read: "late-read"
+            case .encode: "late-encode"
+            case .network: "late-send"
+            case .notification: "late-report"
+            }
+        }
+    }
+
+    /// 等待某个计数达到 n（不轮询墙钟）。
+    @MainActor
+    final class Waiters {
+        private var watchers: [(Int, CheckedContinuation<Void, Never>)] = []
+
+        func until(_ count: Int, current: Int) async {
+            guard current < count else { return }
+            await withCheckedContinuation { watchers.append((count, $0)) }
+        }
+
+        func changed(to current: Int) {
+            let ready = watchers.filter { $0.0 <= current }
+            watchers.removeAll { $0.0 <= current }
+            ready.forEach { $0.1.resume() }
+        }
+    }
+
+    /// 模拟卡住的工作：忽略取消，只有 open() 才返回。
+    @MainActor
+    final class Gate {
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        private var isOpen = false
+        private var arrivals = 0
+        private let watch = Waiters()
+
+        func wait() async {
+            arrivals += 1
+            watch.changed(to: arrivals)
+            guard !isOpen else { return }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+
+        /// 等到累计有 n 次进入 wait()。
+        func untilWaiting(_ count: Int) async {
+            await watch.until(count, current: arrivals)
+        }
+
+        func open() {
+            isOpen = true
+            let waiters = self.waiters
+            self.waiters = []
+            waiters.forEach { $0.resume() }
+        }
+    }
+
+    /// 手动推进的整轮期限：expire(through:) 让期限不晚于该时刻的等待结束；被取消的等待抛出取消。
+    @MainActor
+    final class ManualDeadline {
+        private var waiters: [UUID: (ContinuousClock.Instant, CheckedContinuation<Void, Error>)] = [:]
+        private var expiredThrough: ContinuousClock.Instant?
+        private let watch = Waiters()
+        private(set) var requested: [ContinuousClock.Instant] = []
+
+        func wait(until instant: ContinuousClock.Instant) async throws {
+            requested.append(instant)
+            if let expiredThrough, instant <= expiredThrough { return }
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    waiters[id] = (instant, continuation)
+                    watch.changed(to: waiters.count)
+                }
+            } onCancel: {
+                Task { @MainActor in self.waiters.removeValue(forKey: id)?.1.resume(throwing: CancellationError()) }
+            }
+        }
+
+        /// 等到同时有 n 个期限在等待。
+        func untilWaiting(_ count: Int) async {
+            await watch.until(count, current: waiters.count)
+        }
+
+        func expire(through instant: ContinuousClock.Instant) {
+            expiredThrough = max(expiredThrough ?? instant, instant)
+            let due = waiters.filter { $0.value.0 <= instant }
+            for id in due.keys { waiters.removeValue(forKey: id) }
+            due.values.forEach { $0.1.resume() }
+        }
+    }
+
     @MainActor
     private final class Fixture {
         private let metric = HealthMetric(rawValue: "stepCount")!
@@ -255,7 +570,17 @@ struct BackgroundPushTests {
         private let pendingAnchorData: Data
         let settings: AppSettings
         var configuration: BackgroundPush.Configuration?
-        var events: [String] = []
+        var events: [String] = [] {
+            didSet { eventWatch.changed(to: events.count) }
+        }
+        private let eventWatch = Waiters()
+
+        /// 等到 events 里出现 name（卡住的工作在期限后返回的标记），之后才能结束测试、释放夹具。
+        func untilEvent(_ name: String) async {
+            while !events.contains(name) {
+                await eventWatch.until(events.count + 1, current: events.count)
+            }
+        }
         var notices: [BackgroundPush.ResultNotice] = []
         var hasSamples = true
         var fetchError: (any Error)?
@@ -267,6 +592,20 @@ struct BackgroundPushTests {
         var primaryPOSTOutcome: POSTOutcome?
         var postHosts: [String] = []
         var postAuthorization: [String] = []
+        /// 分页数据源：按后台进度（anchor 5 + 已提交页数）返回第几页。
+        var pages: [[HealthSample]]?
+        var failedMetrics: [HealthMetric] = []
+        var readMetricsOverride: [HealthMetric]?
+        var failSendContaining: String?
+        var sentPages: [String] = []
+        var fetchLimits: [Int] = []
+        var reads: [BackgroundReadStatus.Unreadable?] = []
+        var hang: HangStage?
+        let gate = Gate()
+        /// 整轮期限由测试手动触发，不依赖墙钟（测试并行时主线程可能很忙）。
+        let deadlineControl = ManualDeadline()
+        var deadline: Duration = BackgroundPush.roundDeadline
+        var pageSize = HealthKitManager.backgroundPageSize
         private var usesSavedSettings = false
         private lazy var delivery = BackgroundDelivery(settings: settings, health: HealthKitManager())
         var savedConfiguration: BackgroundPush.Configuration? { delivery.currentConfiguration() }
@@ -324,6 +663,27 @@ struct BackgroundPushTests {
             AppSettings(defaults: try #require(UserDefaults(suiteName: suite)))
         }
 
+        var otherMetric: HealthMetric { HealthMetric(rawValue: "heartRate")! }
+
+        func pageSamples(_ number: Int, count: Int) -> [HealthSample] {
+            let base = Date(timeIntervalSince1970: 1_700_000_000 + Double(number) * 1000)
+            return (0..<count).map { index in
+                let start = base.addingTimeInterval(Double(index))
+                return HealthSample(type: metric.rawValue, category: metric.category.rawValue, value: Double(index),
+                                    stringValue: nil, unit: "count", start: start, end: start,
+                                    source: "Test", uuid: "page\(number)-\(index)")
+            }
+        }
+
+        func backgroundAnchor(is value: Int) -> Bool {
+            background.anchor(for: metric) == HKQueryAnchor(fromValue: value)
+        }
+
+        /// 当前后台进度对应的页号（0 起）：anchor 5 = 第 0 页，每提交一页加 1。
+        private func committedPageCount() -> Int {
+            (0...(pages?.count ?? 0)).first { backgroundAnchor(is: 5 + $0) } ?? -1
+        }
+
         func expectProgress(advanced: Bool, receipt: SendReceipt?) {
             #expect(manual.anchor(for: metric) == HKQueryAnchor(fromValue: 3))
             #expect(background.anchor(for: metric) == HKQueryAnchor(fromValue: advanced ? 7 : 5))
@@ -338,18 +698,39 @@ struct BackgroundPushTests {
 
         lazy var push = BackgroundPush(
             configuration: { [unowned self] in usesSavedSettings ? delivery.currentConfiguration() : configuration },
-            fetch: { [unowned self] metrics in
+            fetchPage: { [unowned self] metrics, limit in
                 #expect(metrics == [metric])
                 events.append("fetch")
+                fetchLimits.append(limit)
                 onFetch?()
+                if hang == .read {
+                    await gate.wait()
+                    events.append("late-read")
+                }
                 if let fetchError { throw fetchError }
+                let readMetrics = readMetricsOverride ?? [metric]
+                if let pages {
+                    let index = committedPageCount()
+                    guard pages.indices.contains(index) else {
+                        return .init(outcome: .init(samples: [], pendingAnchors: [], isIncremental: true, skippedMetrics: []),
+                                     readMetrics: readMetrics, failedMetrics: failedMetrics, partialMetric: nil)
+                    }
+                    let anchor = try #require(AnchorStore.archive(HKQueryAnchor(fromValue: 5 + index + 1)))
+                    return .init(outcome: .init(samples: pages[index],
+                                                pendingAnchors: [.init(metric: metric, anchorData: anchor)],
+                                                isIncremental: true, skippedMetrics: []),
+                                 readMetrics: readMetrics, failedMetrics: failedMetrics,
+                                 partialMetric: index + 1 < pages.count ? metric : nil)
+                }
                 let now = Date(timeIntervalSince1970: 1_700_000_000)
                 let sample = HealthSample(type: metric.rawValue, category: metric.category.rawValue, value: 42,
                                           stringValue: nil, unit: "count", start: now, end: now,
                                           source: "Test", uuid: "test-sample")
-                return .init(samples: hasSamples ? [sample] : [],
-                             pendingAnchors: [.init(metric: metric, anchorData: pendingAnchorData)],
-                             isIncremental: true, skippedMetrics: [])
+                let anchors: [HealthKitManager.FetchOutcome.PendingAnchor] = readMetrics.contains(metric)
+                    ? [.init(metric: metric, anchorData: pendingAnchorData)] : []
+                return .init(outcome: .init(samples: hasSamples ? [sample] : [], pendingAnchors: anchors,
+                                            isIncremental: true, skippedMetrics: []),
+                             readMetrics: readMetrics, failedMetrics: failedMetrics, partialMetric: nil)
             },
             sender: { [unowned self] config, startAuthorization in
                 if usesSavedSettings {
@@ -360,10 +741,22 @@ struct BackgroundPushTests {
                     })
                 }
                 return FakeSender { data in
-                    #expect(String(decoding: data, as: UTF8.self).contains("test-sample"))
+                    let text = String(decoding: data, as: UTF8.self)
+                    if let pages = self.pages {
+                        let sent = pages.indices.map { "page\($0 + 1)" }.filter { text.contains("\"\($0)-") }
+                        #expect(sent.count == 1, "每个请求只带一页")
+                        self.sentPages += sent
+                    } else {
+                        #expect(text.contains("test-sample"))
+                    }
                     self.events.append("send")
                     self.onSend?()
+                    if self.hang == .network {
+                        await self.gate.wait()
+                        self.events.append("late-send")
+                    }
                     if let error = self.sendError { throw error }
+                    if let marker = self.failSendContaining, text.contains(marker) { throw SenderError.httpStatus(413) }
                     return self.receipt
                 }
             },
@@ -378,12 +771,32 @@ struct BackgroundPushTests {
                 settings.lastSendAttempt = attempt
                 events.append("attempt")
             },
+            recordRead: { [unowned self] unreadable, date in
+                settings.backgroundReadStatus.recordRead(unreadable, at: date)
+                reads.append(unreadable)
+            },
             report: { [unowned self] notice in
+                if hang == .notification {
+                    await gate.wait()
+                    events.append("late-report")
+                }
                 notices.append(notice)
                 events.append("report")
             },
+            encode: { [unowned self] samples, includeUUID in
+                if hang == .encode {
+                    await gate.wait()
+                    events.append("late-encode")
+                }
+                return JSONExporter.encode(ExportDocument(samples: samples, device: .init(model: "Simulator", os: "iOS"),
+                                                          range: .init(mode: .incremental, start: nil, end: nil),
+                                                          includeUUID: includeUUID))
+            },
             device: .init(model: "Simulator", os: "iOS"),
-            batchingDelay: .zero)
+            batchingDelay: .zero,
+            deadline: deadline,
+            waitForDeadline: { [deadlineControl] instant in try await deadlineControl.wait(until: instant) },
+            pageSize: pageSize)
 
         @discardableResult
         func notify() -> Task<Void, Never>? {
@@ -471,10 +884,69 @@ struct BackgroundPushTests {
     }
 
     private nonisolated struct FakeSender: ExportSender {
-        let operation: @MainActor @Sendable (Data) throws -> SendReceipt
+        let operation: @MainActor @Sendable (Data) async throws -> SendReceipt
 
         func send(_ data: Data) async throws -> SendReceipt {
             try await operation(data)
+        }
+    }
+}
+
+/// 后台分页读取的组页逻辑（不经 HealthKit）：共用页上限、按指标隔离错误、只带读出指标的进度。
+nonisolated struct BackgroundPageAssemblyTests {
+
+    typealias Part = HealthKitManager.AnchoredPart
+
+    static func part(_ metric: HealthMetric, count: Int) -> Part {
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        let samples = (0..<count).map { index in
+            HealthSample(type: metric.rawValue, category: metric.category.rawValue, value: 1, stringValue: nil,
+                         unit: nil, start: base.addingTimeInterval(Double(index * 2 + metric.rawValue.count % 2)),
+                         end: base, source: "Test", uuid: "\(metric.rawValue)-\(index)")
+        }
+        return Part(samples: samples, anchorData: Data(metric.rawValue.utf8), consumed: count)
+    }
+
+    @Test func pageSharesOneBudgetAndStopsAtTheMetricThatFillsIt() async throws {
+        let metrics = try ["stepCount", "heartRate", "sleepAnalysis"].map { try #require(HealthMetric(rawValue: $0)) }
+        var requested: [String: Int] = [:]
+        let page = try await HealthKitManager.assembleBackgroundPage(metrics: metrics, limit: 5) { metric, limit in
+            requested[metric.rawValue] = limit
+            return Self.part(metric, count: metric == metrics[0] ? 3 : limit)
+        }
+        #expect(requested == ["stepCount": 5, "heartRate": 2])
+        #expect(page.readMetrics == Array(metrics.prefix(2)))
+        #expect(page.partialMetric == metrics[1])
+        #expect(page.hasMore)
+        #expect(page.completedMetrics == [metrics[0]])
+        #expect(page.outcome.samples.count == 5)
+        #expect(page.outcome.samples.map(\.start) == page.outcome.samples.map(\.start).sorted())
+        #expect(page.outcome.pendingAnchors.map(\.metric) == Array(metrics.prefix(2)))
+    }
+
+    @Test func readErrorIsIsolatedToItsMetric() async throws {
+        let metrics = try ["stepCount", "heartRate", "sleepAnalysis", "bodyMass"].map { try #require(HealthMetric(rawValue: $0)) }
+        let page = try await HealthKitManager.assembleBackgroundPage(metrics: metrics, limit: 100) { metric, _ in
+            switch metric.rawValue {
+            case "stepCount": throw HKError(.errorDatabaseInaccessible)
+            case "heartRate": throw HKError(.errorAuthorizationDenied)
+            case "sleepAnalysis": throw URLError(.unknown)
+            default: return Self.part(metric, count: 2)
+            }
+        }
+        #expect(page.failedMetrics == [metrics[0], metrics[2]])
+        #expect(page.outcome.skippedMetrics == [metrics[1]], "授权未决/被拒按原规则跳过，不算读不出")
+        #expect(page.readMetrics == [metrics[3]])
+        #expect(page.outcome.pendingAnchors.map(\.metric) == [metrics[3]], "只提交真正读出的指标")
+        #expect(!page.hasMore)
+    }
+
+    @Test func pageReadPropagatesCancellation() async throws {
+        let metric = try #require(HealthMetric(rawValue: "stepCount"))
+        await #expect(throws: CancellationError.self) {
+            _ = try await HealthKitManager.assembleBackgroundPage(metrics: [metric, metric], limit: 10) { _, _ in
+                throw CancellationError()
+            }
         }
     }
 }

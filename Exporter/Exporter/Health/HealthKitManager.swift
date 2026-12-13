@@ -129,11 +129,9 @@ final class HealthKitManager {
 
     func observe(_ metric: HealthMetric, update: @escaping @MainActor @Sendable (HKObserverQuery, @escaping () -> Void) -> Void) -> HKObserverQuery? {
         guard let type = metric.sampleType else { return nil }
-        let query = HKObserverQuery(sampleType: type, predicate: nil) { query, completion, error in
-            guard error == nil else {
-                completion()
-                return
-            }
+        let query = HKObserverQuery(sampleType: type, predicate: nil) { query, completion, _ in
+            // 观察出错也按一次唤醒处理：由接下来的读取结果决定是否显示「暂时无法读取」，
+            // 而不是静默结束；读不出时进度保留，解锁或下次唤醒重试。
             Task { @MainActor in update(query, completion) }
         }
         healthStore.execute(query)
@@ -1002,6 +1000,124 @@ final class HealthKitManager {
         case .activeEnergy:  return "activeEnergy"
         case .appleMoveTime: return "appleMoveTime"
         @unknown default:    return nil
+        }
+    }
+}
+
+// MARK: - 后台推送分页读取
+
+extension HealthKitManager {
+    /// 后台推送每页最多读取的条目数（样本 + 删除记录）。v3 紧凑行约 50–100 字节/条，
+    /// 一页约 0.25–0.5 MB：低于常见接收端 1 MB 的请求体上限，在后台 20 秒请求时限内也能传完，
+    /// 同时把一页内存限制在几千条样本。
+    nonisolated static let backgroundPageSize = 5000
+
+    /// 后台推送的一页。outcome 只带本页读到的指标进度，发送收到完整成功响应后才提交。
+    nonisolated struct BackgroundPage: Sendable {
+        let outcome: FetchOutcome
+        /// 本页读取成功的指标（含读到上限的那一项）。
+        let readMetrics: [HealthMetric]
+        /// 非授权类错误读不出的指标：不带进度，原进度保留，之后重试。
+        let failedMetrics: [HealthMetric]
+        /// 读满上限、之后可能还有数据的指标；有它时还有下一页。
+        let partialMetric: HealthMetric?
+
+        var hasMore: Bool { partialMetric != nil }
+        /// 已读到末尾的指标：本页发送成功后，本轮后续页不必再查。
+        var completedMetrics: [HealthMetric] { readMetrics.filter { $0 != partialMetric } }
+    }
+
+    /// 单个指标一次分页查询的结果。
+    nonisolated struct AnchoredPart: Sendable {
+        let samples: [HealthSample]
+        let anchorData: Data?
+        /// 本次占用的条目数（样本 + 删除记录），计入页上限。
+        let consumed: Int
+    }
+
+    /// 从后台进度（与手动进度独立）读一页。不落盘 anchor。@concurrent：转换与排序不占主线程。
+    @concurrent nonisolated func fetchBackgroundPage(metrics: [HealthMetric],
+                                         limit: Int = backgroundPageSize) async throws -> BackgroundPage {
+        guard isHealthDataAvailable else { throw HealthError.unavailable }
+        return try await Self.assembleBackgroundPage(metrics: metrics, limit: limit) { metric, limit in
+            try await self.fetchBackgroundPart(metric, limit: limit)
+        }
+    }
+
+    /// 按顺序逐个指标读取，共用一页上限：某一项读满剩余额度就停在这里，下一页从它的新进度继续。
+    /// 授权未决/被拒跳过；其他错误只让这一项读不出（不带进度），不影响其他指标。
+    nonisolated static func assembleBackgroundPage(
+        metrics: [HealthMetric], limit: Int,
+        read: (HealthMetric, Int) async throws -> AnchoredPart
+    ) async throws -> BackgroundPage {
+        var remaining = max(1, limit)
+        var samples: [HealthSample] = []
+        var anchors: [FetchOutcome.PendingAnchor] = []
+        var readMetrics: [HealthMetric] = []
+        var skipped: [HealthMetric] = []
+        var failed: [HealthMetric] = []
+        var partial: HealthMetric?
+        for metric in metrics {
+            try Task.checkCancellation()
+            do {
+                let part = try await read(metric, remaining)
+                readMetrics.append(metric)
+                samples += part.samples
+                if let data = part.anchorData { anchors.append(.init(metric: metric, anchorData: data)) }
+                if part.consumed >= remaining {
+                    partial = metric
+                    break
+                }
+                remaining -= part.consumed
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch where shouldSkip(error, metric: metric) {
+                skipped.append(metric)
+            } catch {
+                failed.append(metric)
+            }
+        }
+        samples.sort { $0.start < $1.start }
+        return BackgroundPage(outcome: FetchOutcome(samples: samples, pendingAnchors: anchors,
+                                                    isIncremental: true, skippedMetrics: skipped),
+                              readMetrics: readMetrics, failedMetrics: failed, partialMetric: partial)
+    }
+
+    private nonisolated func fetchBackgroundPart(_ metric: HealthMetric, limit: Int) async throws -> AnchoredPart {
+        guard let type = metric.sampleType else { return AnchoredPart(samples: [], anchorData: nil, consumed: 0) }
+        var anchor = backgroundAnchorStore.anchor(for: metric)
+        var anchorData: Data?
+        while true {
+            try Task.checkCancellation()
+            let (raw, deletedCount, newAnchor) = try await runBackgroundAnchoredQuery(type, anchor: anchor, limit: limit)
+            if let newAnchor, let data = AnchorStore.archive(newAnchor) { anchorData = data }
+            let samples = Self.convert(raw, metric: metric)
+            let consumed = raw.count + deletedCount
+            // 整页只有删除记录（或无法转换的样本）时在内存里接着往后读：空页不发送、进度又不能提前保存，
+            // 否则分页会卡在原地。进度仍随下一个有样本的页在发送成功后才保存。
+            if consumed >= limit, samples.isEmpty, let newAnchor, newAnchor != anchor {
+                anchor = newAnchor
+                continue
+            }
+            return AnchoredPart(samples: samples, anchorData: anchorData, consumed: consumed)
+        }
+    }
+
+    /// 与手动读取一样经 `runOnce` 收尾：轮次到期或被取消时停止查询并立即结束，迟到回调不再生效。
+    private nonisolated func runBackgroundAnchoredQuery(_ type: HKSampleType, anchor: HKQueryAnchor?,
+                                                        limit: Int) async throws -> ([HKSample], Int, HKQueryAnchor?) {
+        let store = healthStore
+        return try await Self.runOnce { finish in
+            let query = HKAnchoredObjectQuery(type: type, predicate: nil, anchor: anchor, limit: limit) {
+                _, samples, deleted, newAnchor, error in
+                if let error {
+                    finish(.failure(error))
+                } else {
+                    finish(.success((samples ?? [], deleted?.count ?? 0, newAnchor)))
+                }
+            }
+            store.execute(query)
+            return { store.stop(query) }
         }
     }
 }

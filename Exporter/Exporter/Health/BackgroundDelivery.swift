@@ -25,8 +25,8 @@ final class BackgroundDelivery {
             guard let self, !self.configurationNeedsRefresh else { return nil }
             return self.configuration
         },
-        fetch: { [health] metrics in
-            try await health.fetch(metrics: metrics, mode: .incremental, start: nil, end: nil, background: true)
+        fetchPage: { [health] metrics, limit in
+            try await health.fetchBackgroundPage(metrics: metrics, limit: limit)
         },
         sender: { config, startAuthorization in BackgroundDelivery.makeSender(config, startAuthorization: startAuthorization) },
         commit: { [health, settings] outcome, receipt in
@@ -34,6 +34,7 @@ final class BackgroundDelivery {
             settings.lastSendReceipt = receipt
         },
         recordAttempt: { [settings] attempt in settings.lastSendAttempt = attempt },
+        recordRead: { [settings] unreadable, date in settings.backgroundReadStatus.recordRead(unreadable, at: date) },
         report: { [notifications] result in await notifications.report(result) },
         device: .init(model: UIDevice.current.model,
                       os: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"))
@@ -57,7 +58,10 @@ final class BackgroundDelivery {
         recoveryObservers = [UIApplication.protectedDataDidBecomeAvailableNotification,
                              UIApplication.didBecomeActiveNotification].map { name in
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.retryEndpointRecordIfNeeded() }
+                MainActor.assumeIsolated {
+                    self?.retryEndpointRecordIfNeeded()
+                    self?.retryBackgroundReadIfNeeded()
+                }
             }
         }
     }
@@ -70,6 +74,21 @@ final class BackgroundDelivery {
     func retryEndpointRecordIfNeeded() {
         guard settings.endpointRecordStatus == .unavailable else { return }
         Task { [settings] in await settings.reloadEndpointRecordIfNeeded() }
+    }
+
+    /// 上次后台读不出健康数据（如设备锁定）或订阅更新失败时，在保护数据可用或应用激活时重试；
+    /// 进度一直保留，重试读取仍走同一推送队列和发送许可，不额外产生发送记录。
+    func retryBackgroundReadIfNeeded() {
+        let status = settings.backgroundReadStatus
+        if status.registrationFailed, !observers.isEmpty {
+            registrationsChanged = true
+            if registrationWorker == nil {
+                registrationWorker = Task { await reconcileRegistrations() }
+            }
+        }
+        guard status.unreadable != nil, settings.endpointRecordStatus == .available else { return }
+        refreshSettingsIfNeeded()
+        push.notify(completion: {})
     }
 
     func start() {
@@ -205,6 +224,12 @@ final class BackgroundDelivery {
                     logger.debug("HealthKit background delivery registration was unavailable for a sample type.")
                 }
             }
+        }
+        // 设置中途变化时由下一次 applySettings 重新登记，这里不下结论。
+        guard !configurationNeedsRefresh else { return }
+        let failed = !Set(observers.keys).subtracting(enabledThisLaunch).isEmpty
+        if settings.backgroundReadStatus.registrationFailed != failed {
+            settings.backgroundReadStatus.registrationFailed = failed
         }
     }
 
