@@ -111,6 +111,8 @@ struct EndpointSettingsTests {
             defaults.set(" http://nas.local/hook ", forKey: "settings.backupEndpoint")
             defaults.set(" Bearer legacy-test-value ", forKey: "settings.authHeader")
             defaults.set(true, forKey: "settings.backgroundPushEnabled")
+            // 已有显式指标选择；缺少选择时会暂停推送，见 SettingsDraftTests。
+            defaults.set(["stepCount"], forKey: "settings.selectedMetrics")
 
             let settings = AppSettings(defaults: defaults)
             #expect(settings.endpoint == " https://primary.test/hook ")

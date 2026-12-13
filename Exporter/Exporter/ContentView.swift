@@ -142,7 +142,16 @@ struct ContentView: View {
                 .font(.footnote)
             }
         } footer: {
-            Text("已选 \(model.settings.selectedMetrics.count) / \(HealthMetric.registered.count) 项。展开分类可查看各指标的最近数据。")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("已选 \(model.settings.selectedMetrics.count) / \(HealthMetric.registered.count) 项。展开分类可查看各指标的最近数据。")
+                // 主页选择与后台推送共用，开启推送时提示。
+                if model.settings.backgroundPushEnabled {
+                    Text("这里的选择也决定后台推送发送哪些数据。")
+                        .accessibilityIdentifier("metrics-push-scope-note")
+                } else if model.settings.backgroundPushNeedsReview {
+                    Text("后台推送已暂停：无法确认之前保存的指标选择。核对这里的选择后，可在设置中重新开启推送。")
+                }
+            }
         }
     }
 
