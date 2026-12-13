@@ -72,6 +72,11 @@ struct CatalogTests {
         }
     }
 
+    @Test func perObjectPanelNames() {
+        #expect(HealthKitManager.perObjectDisplayName(HKObjectType.userAnnotatedMedicationType()) == "用药记录")
+        #expect(HealthKitManager.perObjectDisplayName(HKObjectType.visionPrescriptionType()) == "验光处方")
+    }
+
     @Test func perObjectAuthTypesExcludedFromStandardReadSet() throws {
         // 守门测试：视力处方 / 用药剂量事件绝对不允许进入标准授权读集合。
         // 放进 requestAuthorization 或 getRequestStatusForAuthorization 的读集合
@@ -293,6 +298,33 @@ struct RobustnessTests {
         #expect(makeIsolatedSettings(storedThreshold: 1).largeExportThresholdDays == 1)
         #expect(makeIsolatedSettings(storedThreshold: 3).largeExportThresholdDays == 3)
         #expect(makeIsolatedSettings(storedThreshold: 30).largeExportThresholdDays == 30)
+    }
+
+    /// 首次授权流程进行中（含面板间隙）连点：不再发起普通授权或补开，也不弹说明。
+    @Test func authorizationTapsIgnoredWhileAuthorizing() async {
+        let model = ExportModel(settings: makeIsolatedSettings(storedThreshold: nil), health: HealthKitManager())
+        final class Gate { var release: CheckedContinuation<Void, Never>? }
+        let gate = Gate()
+        let first = Task {
+            await model.runAuthorization {
+                await withCheckedContinuation { gate.release = $0 }
+            }
+        }
+        for _ in 0..<200 where gate.release == nil { try? await Task.sleep(for: .milliseconds(5)) }
+        #expect(model.isAuthorizing)
+
+        model.handleAuthorizationTap()
+        #expect(!model.showAuthFlowNotice && !model.showAuthSettingsAlert)
+        #expect(await model.runAuthorization { Issue.record("不应执行第二轮授权") } == false)
+        // 两个真实入口都被同一个忙状态拦下（若未拦截，会去请求 HealthKit 并清空 errorMessage）。
+        model.errorMessage = "marker"
+        await model.proceedAuthorization()
+        await model.requestPerObjectAuthorizationAgain()
+        #expect(model.errorMessage == "marker")
+
+        gate.release?.resume()
+        #expect(await first.value)
+        #expect(!model.isAuthorizing)
     }
 
     /// R1（条件一）：导出执行中（isWorking）再次 startExport 必须被拒绝。

@@ -10,6 +10,8 @@
 import Foundation
 #if canImport(HealthKit)
 import HealthKit
+import UIKit
+
 
 // MARK: - HealthMetric ↔ HealthKit 映射（仅在支持 HealthKit 的平台编译）
 
@@ -174,14 +176,59 @@ final class HealthKitManager {
         }
     }
 
-    func requestAuthorization(for metrics: [HealthMetric]) async throws {
+    /// 依次弹出标准授权面板和各逐对象授权面板（用户取消/拒绝不算失败）。
+    func requestAuthorization(for metrics: [HealthMetric]) async throws -> PerObjectAuthSequencer.Outcome {
         guard isHealthDataAvailable else { throw HealthError.unavailable }
         try await healthStore.requestAuthorization(toShare: [], read: Self.standardReadTypes(for: metrics))
-        // 逐对象类型逐个请求；用户拒绝/取消不影响其余授权。
-        for type in Self.perObjectAuthTargets(for: metrics) {
-            _ = try? await healthStore.requestPerObjectReadAuthorization(for: type, predicate: nil)
-        }
         hasRequestedAuthorization = true
+        return await requestPerObjectAuthorizations(for: metrics)
+    }
+
+    /// 只弹逐对象授权面板（用药记录、验光处方）。苹果文档：这类请求每次都会询问用户，
+    /// 所以授权已决后也能随时补开；不会重走标准授权。
+    func requestPerObjectAuthorizations(for metrics: [HealthMetric]) async -> PerObjectAuthSequencer.Outcome {
+        guard isHealthDataAvailable else { return .unavailable }
+        let targets = Self.perObjectAuthTargets(for: metrics).map {
+            PerObjectAuthSequencer.Target(type: $0, name: Self.perObjectDisplayName($0))
+        }
+        return await perObjectSequencer.run(targets)
+    }
+
+    @ObservationIgnored
+    private lazy var perObjectSequencer: PerObjectAuthSequencer = {
+        let store = healthStore
+        return PerObjectAuthSequencer(
+            canPresent: { Self.canPresentSheet },
+            isPresenting: { Self.hasPresentation },
+            request: { type in try await store.requestPerObjectReadAuthorization(for: type, predicate: nil) }
+        )
+    }()
+
+    /// 逐对象面板的展示名（用于提示）。
+    nonisolated static func perObjectDisplayName(_ type: HKObjectType) -> String {
+        type == HKObjectType.userAnnotatedMedicationType() ? "用药记录" : "验光处方"
+    }
+
+    private static var windows: [UIWindow] {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive }
+            .flatMap(\.windows)
+    }
+
+    /// App 在前台、有主窗口，且没有任何弹层（系统面板、提示框、正在收起的弹层都算）。
+    private static var canPresentSheet: Bool {
+        UIApplication.shared.applicationState == .active
+            && windows.contains(where: \.isKeyWindow)
+            && !hasPresentation
+    }
+
+    /// App 的任一窗口上是否正有弹层。
+    private static var hasPresentation: Bool {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .contains { $0.rootViewController?.presentedViewController != nil }
     }
 
     /// 系统是否还会为这些类型弹出授权面板。`.unnecessary` 表示已决，无法再弹。

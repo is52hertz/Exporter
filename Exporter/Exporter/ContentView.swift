@@ -46,10 +46,13 @@ struct ContentView: View {
                 Text(model.errorMessage ?? "")
             }
             .alert("管理健康权限", isPresented: $model.showAuthSettingsAlert) {
+                Button("选择用药记录和验光处方") {
+                    Task { await model.requestPerObjectAuthorizationAgain() }
+                }
                 Button("去设置") { model.openSystemSettings() }
                 Button("好", role: .cancel) {}
             } message: {
-                Text("授权面板只能由系统首次弹出。如需更改读取权限，请在「设置 → 隐私与安全性 → 健康」或「健康 App → 共享」中调整。")
+                Text("健康数据的授权面板只能由系统首次弹出，如需更改，请在「设置 → 隐私与安全性 → 健康」或「健康 App → 共享」中调整。用药记录和验光处方可以随时在这里重新选择。")
             }
             .disabled(model.isWorking)
             .overlay {
@@ -73,6 +76,7 @@ struct ContentView: View {
                 Label(model.authorizationDetermined ? "健康权限已设置（点此管理）" : "请求健康数据授权",
                       systemImage: "heart.text.square")
             }
+            .disabled(model.isAuthorizing)
         } footer: {
             Text("仅读取你授权的数据。HealthKit 不会告知 App 你“拒绝”了哪些项；下方各指标显示的是探测到的最近数据。")
         }
