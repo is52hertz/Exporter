@@ -529,6 +529,117 @@ struct BackgroundPushTests {
         fixture.expectProgress(advanced: true, receipt: fixture.receipt)
     }
 
+    // MARK: 整轮读取成功 / 失败 / 中断（Sol 632 · 4）
+
+    private static let earlierSuccess = Date(timeIntervalSince1970: 1_000)
+
+    /// 从「上次成功 T + 读不出」开始。
+    private func startUnreadable(_ fixture: Fixture) {
+        fixture.settings.backgroundReadStatus.recordRead(nil, at: Self.earlierSuccess)
+        fixture.settings.backgroundReadStatus.recordRead(.all, at: Date(timeIntervalSince1970: 2_000))
+    }
+
+    /// 第一页读出、第二页读不出（抛错或这一项失败）：第一页照常发送提交，但不清除读取失败，成功时间仍是 T。
+    @Test(arguments: [true, false])
+    func firstPageSuccessDoesNotClearAFailureOnTheSecondPage(throwing: Bool) async throws {
+        let fixture = try Fixture()
+        startUnreadable(fixture)
+        fixture.pages = [fixture.pageSamples(1, count: 2), fixture.pageSamples(2, count: 2)]
+        fixture.failingPage = (1, throwing)
+        await fixture.notify()?.value
+
+        #expect(fixture.sentPages == ["page1"])
+        #expect(fixture.backgroundAnchor(is: 6), "第一页已提交")
+        #expect(!fixture.reads.contains(where: { $0 == nil }), "没有记整轮成功")
+        let status = fixture.settings.backgroundReadStatus
+        #expect(status.lastSuccessfulRead == Self.earlierSuccess)
+        #expect(status.unreadable == .all, "唯一的指标第二页读不出，没有其余读成功的项")
+        #expect(status.needsAttention, "解锁时会补读")
+    }
+
+    /// 第二页读取卡到期限：由收尾记一次「没读完」，成功时间仍是 T；读取迟到返回也不改状态。
+    @Test func readTimeoutOnTheSecondPageRecordsInterrupted() async throws {
+        let fixture = try Fixture()
+        startUnreadable(fixture)
+        fixture.pages = [fixture.pageSamples(1, count: 2), fixture.pageSamples(2, count: 2)]
+        fixture.hangOnFetch = 2
+        let worker = fixture.notify()
+        await fixture.gate.untilWaiting(1)
+        await fixture.deadlineControl.untilWaiting(1)
+        fixture.deadlineControl.expire(through: .now.advanced(by: .seconds(3600)))
+        await worker?.value
+
+        #expect(fixture.sentPages == ["page1"])
+        #expect(fixture.reads == [.interrupted])
+        #expect(fixture.settings.backgroundReadStatus.unreadable == .interrupted)
+        #expect(fixture.settings.backgroundReadStatus.lastSuccessfulRead == Self.earlierSuccess)
+        #expect(try fixture.restartSettings().backgroundReadStatus.unreadable == .interrupted)
+
+        fixture.gate.open()
+        await fixture.untilEvent("late-read")
+        #expect(fixture.reads == [.interrupted])
+        #expect(fixture.sentPages == ["page1"])
+    }
+
+    /// 读取中被撤销（不是超时）：不记录读取状态。
+    @Test func cancelDuringReadRecordsNoReadState() async throws {
+        let fixture = try Fixture()
+        startUnreadable(fixture)
+        fixture.hang = .read
+        var completions = 0
+        let worker = fixture.push.notify { completions += 1 }
+        await fixture.gate.untilWaiting(1)
+        fixture.push.cancel()
+        await worker?.value
+        #expect(completions == 1)
+        #expect(fixture.reads.isEmpty)
+        #expect(fixture.settings.backgroundReadStatus.unreadable == .all)
+        fixture.gate.open()
+        await fixture.untilEvent("late-read")
+        #expect(fixture.reads.isEmpty)
+    }
+
+    /// 发送阶段超时：读取已整轮成功（记一次），不再记「没读完」。
+    @Test func sendTimeoutIsNotAReadInterruption() async throws {
+        let fixture = try Fixture()
+        startUnreadable(fixture)
+        fixture.hang = .network
+        let worker = fixture.notify()
+        await fixture.gate.untilWaiting(1)
+        fixture.deadlineControl.expire(through: .now.advanced(by: .seconds(3600)))
+        await worker?.value
+        #expect(fixture.reads == [nil])
+        #expect(fixture.settings.backgroundReadStatus.unreadable == nil)
+        fixture.gate.open()
+        await fixture.untilEvent("late-send")
+        #expect(fixture.reads == [nil])
+    }
+
+    /// 全部因未授权跳过：不冒充读取成功，状态保持。
+    @Test func allSkippedIsNotAReadSuccess() async throws {
+        let fixture = try Fixture()
+        startUnreadable(fixture)
+        fixture.readMetricsOverride = []
+        fixture.skippedMetrics = [try #require(HealthMetric(rawValue: "stepCount"))]
+        fixture.hasSamples = false
+        await fixture.notify()?.value
+        #expect(fixture.reads.isEmpty)
+        #expect(fixture.settings.backgroundReadStatus.lastSuccessfulRead == Self.earlierSuccess)
+        #expect(fixture.settings.backgroundReadStatus.unreadable == .all)
+        #expect(!fixture.events.contains("send"))
+    }
+
+    /// 合法的空数据（读出但没有新样本）算整轮成功。
+    @Test func legitimateEmptyReadIsASuccess() async throws {
+        let fixture = try Fixture()
+        startUnreadable(fixture)
+        fixture.hasSamples = false
+        await fixture.notify()?.value
+        #expect(fixture.reads == [nil])
+        #expect(fixture.settings.backgroundReadStatus.unreadable == nil)
+        #expect(try #require(fixture.settings.backgroundReadStatus.lastSuccessfulRead) > Self.earlierSuccess)
+    }
+
     @Test func readStatusRecordingKeepsLastSuccessAndPersists() throws {
         let suite = "BackgroundPushTests-\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -681,6 +792,12 @@ struct BackgroundPushTests {
         var fetchLimits: [Int] = []
         var reads: [BackgroundReadStatus.Unreadable?] = []
         var hang: HangStage?
+        /// 第几次读取（1 起）卡住；与 hang == .read 不同，只卡这一次。
+        var hangOnFetch: Int?
+        /// 分页时第几页（0 起）读不出：throw = 整个读取抛错，否则这一项读不出。
+        var failingPage: (index: Int, throwing: Bool)?
+        var skippedMetrics: [HealthMetric] = []
+        private(set) var fetchCount = 0
         let gate = Gate()
         /// 整轮期限由测试手动触发，不依赖墙钟（测试并行时主线程可能很忙）。
         let deadlineControl = ManualDeadline()
@@ -783,8 +900,9 @@ struct BackgroundPushTests {
                 #expect(metrics == [metric])
                 events.append("fetch")
                 fetchLimits.append(limit)
+                fetchCount += 1
                 onFetch?()
-                if hang == .read {
+                if hang == .read || hangOnFetch == fetchCount {
                     await gate.wait()
                     events.append("late-read")
                 }
@@ -792,6 +910,11 @@ struct BackgroundPushTests {
                 let readMetrics = readMetricsOverride ?? [metric]
                 if let pages {
                     let index = committedPageCount()
+                    if let failingPage, failingPage.index == index {
+                        if failingPage.throwing { throw HKError(.errorDatabaseInaccessible) }
+                        return .init(outcome: .init(samples: [], pendingAnchors: [], isIncremental: true, skippedMetrics: []),
+                                     readMetrics: [], failedMetrics: [metric], partialMetric: nil)
+                    }
                     guard pages.indices.contains(index) else {
                         return .init(outcome: .init(samples: [], pendingAnchors: [], isIncremental: true, skippedMetrics: []),
                                      readMetrics: readMetrics, failedMetrics: failedMetrics, partialMetric: nil)
@@ -810,7 +933,7 @@ struct BackgroundPushTests {
                 let anchors: [HealthKitManager.FetchOutcome.PendingAnchor] = readMetrics.contains(metric)
                     ? [.init(metric: metric, anchorData: pendingAnchorData)] : []
                 return .init(outcome: .init(samples: hasSamples ? [sample] : [], pendingAnchors: anchors,
-                                            isIncremental: true, skippedMetrics: []),
+                                            isIncremental: true, skippedMetrics: skippedMetrics),
                              readMetrics: readMetrics, failedMetrics: failedMetrics, partialMetric: nil)
             },
             sender: { [unowned self] config, startAuthorization in

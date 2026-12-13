@@ -155,7 +155,7 @@ final class BackgroundPush {
         revokeActiveStart()
         worker?.cancel()
         // 不等在途的读取、编码、发送或通知退出：立即结束本轮并完成回调，迟到的结果不再提交。
-        currentRound?.end()
+        currentRound?.cancel()
         completePending()
     }
 
@@ -191,8 +191,12 @@ final class BackgroundPush {
                 await self?.push(round)
             }
             if currentRound === round { currentRound = nil }
-            if round.expired {
+            let timedOut = !round.cancelled && (round.expired || now() >= round.deadline)
+            if timedOut {
                 logger.notice("Background push round reached its deadline; unsent pages stay pending.")
+                // 只有读取阶段超时才算「没读完」：由收尾记录一次，迟到的读取结果不能再改状态。
+                // 主动取消、编码 / 发送 / 通知阶段超时都不记录读取状态。
+                if round.phase == .reading { recordRead(.interrupted, Date()) }
             }
             // Give the report its scheduling attempt before completing the HealthKit wakes.
             batch.forEach { $0.complete() }
@@ -216,6 +220,8 @@ final class BackgroundPush {
 
     /// 一轮：逐页读取 → 编码 → 发送 → 收到完整成功响应后只提交这一页的进度，直到读完、失败或期限到。
     /// 某页失败就停在这一页，已成功的页不会重发；下一轮从这一页的进度继续。
+    /// 读取状态：非授权类读取错误立即记录（保留上次成功时间）；只有所有页都读完、确有指标读出且
+    /// 本轮没有任何读取失败，才记一次整轮读取成功。全部因未授权跳过不算成功。
     private func push(_ round: Round) async {
         guard let config = configuration(), round.isLive else { return }
         activeStartAuthorization = round.startAuthorization
@@ -226,28 +232,33 @@ final class BackgroundPush {
 
         var excluded = Set<HealthMetric>()
         var failed = Set<HealthMetric>()
-        var anyRead = false
+        var readEver = Set<HealthMetric>()
         var sentCount = 0
         var notice: ResultNotice?
         while round.isLive {
             let metrics = config.metrics.filter { !excluded.contains($0) }
             guard !metrics.isEmpty else { break }
             let page: HealthKitManager.BackgroundPage
+            round.phase = .reading
             do {
                 page = try await fetchPage(metrics, pageSize)
             } catch {
                 if isCurrent(config, round), !isCancellation(error) {
+                    round.phase = .working
                     logger.error("Background push could not read samples; anchors were not advanced.")
-                    recordRead(anyRead ? .partial(count: max(1, failed.count)) : .all, Date())
+                    recordRead(Self.readFailure(failed.union(metrics), read: readEver), Date())
                 }
                 break
             }
             guard isCurrent(config, round) else { break }
+            round.phase = .working
             failed.formUnion(page.failedMetrics)
-            anyRead = anyRead || !page.readMetrics.isEmpty
-            recordRead(failed.isEmpty ? nil : (anyRead ? .partial(count: failed.count) : .all), Date())
+            readEver.formUnion(page.readMetrics)
             if !page.failedMetrics.isEmpty {
                 logger.error("Background push could not read some sample types; their anchors were kept.")
+                recordRead(Self.readFailure(failed, read: readEver), Date())
+            } else if !page.hasMore, failed.isEmpty, !readEver.isEmpty {
+                recordRead(nil, Date())
             }
 
             let outcome = page.outcome
@@ -284,6 +295,13 @@ final class BackgroundPush {
         guard let notice, isCurrent(config, round) else { return }
         await report(notice)
     }
+
+    /// 读不出的范围：除读不出的项以外再没有读成功的指标就是「全部」，否则是其中几项。
+    /// 同一项前一页读出、后一页读不出，算读不出。
+    private static func readFailure(_ failing: Set<HealthMetric>,
+                                    read: Set<HealthMetric>) -> BackgroundReadStatus.Unreadable {
+        read.subtracting(failing).isEmpty ? .all : .partial(count: failing.count)
+    }
 }
 
 /// 一次系统唤醒的结束回调与它的期限；回调最多调用一次。
@@ -314,8 +332,14 @@ private final class Round {
     let deadline: ContinuousClock.Instant
     let startAuthorization: POSTStartAuthorization
     private let now: @Sendable () -> ContinuousClock.Instant
+    enum Phase { case idle, reading, working }
+
     private var running = true
     private(set) var expired = false
+    /// 被 BackgroundPush.cancel() 撤销（不是超时）。
+    private(set) var cancelled = false
+    /// 当前在读取健康数据还是在之后的编码 / 发送 / 通知。
+    var phase: Phase = .idle
     private var task: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var onEnd: (() -> Void)?
@@ -348,6 +372,12 @@ private final class Round {
                 self.end()
             }
         }
+    }
+
+    func cancel() {
+        guard running else { return }
+        cancelled = true
+        end()
     }
 
     func end() {

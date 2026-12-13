@@ -9,9 +9,13 @@ nonisolated struct BackgroundReadStatus: Codable, Equatable, Sendable {
         case all
         /// 部分指标读不出，其余已读取（也已按页发送）。
         case partial(count: Int)
+        /// 读取阶段到了整轮期限还没读完（如锁屏时查询一直不返回），需要再读。
+        /// 主动取消、发送或通知阶段超时都不算。
+        case interrupted
     }
 
-    /// 最近一次所有指标都读取成功（不论有没有新数据、发没发送）的时间。
+    /// 最近一次整轮读取成功的时间：所有页都读完、确有指标读出且没有任何读取失败
+    /// （合法的空数据也算；全部因未授权跳过不算）。不论发没发送。
     var lastSuccessfulRead: Date?
     /// 最近一次读取失败的范围；nil 表示最近一次读取没有出错。
     var unreadable: Unreadable?

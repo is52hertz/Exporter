@@ -223,6 +223,8 @@ struct ContentView: View {
                     Text("后台暂时无法读取健康数据，解锁后会重试。")
                 case .partial(let count)?:
                     Text("后台暂时无法读取其中 \(count) 项健康数据，之后会自动重试。")
+                case .interrupted?:
+                    Text("后台读取健康数据未能在时限内完成，解锁后会重试。")
                 case nil:
                     Text("后台暂时无法订阅健康数据更新，解锁或重新打开应用后会重试。")
                 }
