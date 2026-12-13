@@ -25,7 +25,7 @@ final class PerObjectAuthSequencer {
         var settleConfirmations = 2
         /// 就绪后再留的收尾时间。
         var settleGrace: Duration = .milliseconds(200)
-        /// 发出请求后等面板出现或回调的最多轮询次数（默认约 2 秒）。
+        /// 发出请求后、没有面板显示时等回调的最多轮询次数（默认约 2 秒；面板显示期间不计）。
         var appearPolls = 20
     }
 
@@ -35,12 +35,14 @@ final class PerObjectAuthSequencer {
     }
 
     enum Outcome: Equatable {
-        /// 每个面板都回调了（用户允许、拒绝或取消都算）。
+        /// 每个面板都回调了（用户允许、拒绝或取消都算，所以只代表流程结束）。
         case completed
         /// 上一次的请求还没回调，这次没有发任何请求。
         case busy
         /// 这些面板未能确认完成：没发出（窗口未就绪），或发出后迟迟没有回调，或回调报错。
         case unconfirmed([String])
+        /// 设备不支持健康数据，什么都没发。
+        case unavailable
     }
 
     private let request: (HKObjectType) async throws -> Void
@@ -133,15 +135,21 @@ final class PerObjectAuthSequencer {
             pending.onLateFinish?()
             return ok
         }
-        var polls = 0
-        while pending.result == nil && !isPresenting() && polls < timing.appearPolls {
-            polls += 1
+        // 系统面板显示期间不计时（用户可能停留很久，或中途切去设置再回来）；
+        // 没有面板时累计等待，超过上限仍无回调就按卡住处理。
+        var idlePolls = 0
+        while pending.result == nil {
+            if isPresenting() {
+                idlePolls = 0
+            } else {
+                idlePolls += 1
+                if idlePolls > timing.appearPolls {
+                    // 主线程上检查和挂钩之间没有挂起点，回调不会在中间插进来。
+                    pending.onLateFinish = { [weak self] in self?.isBusy = false }
+                    return .stalled
+                }
+            }
             try? await Task.sleep(for: timing.poll)
-        }
-        if pending.result == nil && !isPresenting() {
-            // 主线程上检查和挂钩之间没有挂起点，回调不会在中间插进来。
-            pending.onLateFinish = { [weak self] in self?.isBusy = false }
-            return .stalled
         }
         return await task.value ? .finished : .failed
     }

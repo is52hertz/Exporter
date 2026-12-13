@@ -76,6 +76,7 @@ struct ContentView: View {
                 Label(model.authorizationDetermined ? "健康权限已设置（点此管理）" : "请求健康数据授权",
                       systemImage: "heart.text.square")
             }
+            .disabled(model.isAuthorizing)
         } footer: {
             Text("仅读取你授权的数据。HealthKit 不会告知 App 你“拒绝”了哪些项；下方各指标显示的是探测到的最近数据。")
         }

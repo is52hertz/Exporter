@@ -130,6 +130,7 @@ final class ExportModel {
 
     /// 未决 → 先弹流程说明（授权分三个系统面板）；已决 → 弹说明（引导去设置）。
     func handleAuthorizationTap() {
+        guard !isAuthorizing else { return }
         if authorizationDetermined {
             showAuthSettingsAlert = true
         } else {
@@ -139,24 +140,41 @@ final class ExportModel {
 
     /// 用户确认流程说明后实际发起授权（依次弹出健康数据 / 用药 / 验光处方面板）。
     func proceedAuthorization() async {
-        errorMessage = nil
-        do {
-            let outcome = try await health.requestAuthorization(for: HealthMetric.registered)
-            settings.hasRequestedAuthorization = true
-            apply(outcome, firstRun: true)
-        } catch {
-            errorMessage = error.localizedDescription
+        await runAuthorization { [self] in
+            errorMessage = nil
+            do {
+                let outcome = try await health.requestAuthorization(for: HealthMetric.registered)
+                settings.hasRequestedAuthorization = true
+                apply(outcome, firstRun: true)
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+            await refreshAuthorizationState()
+            await reprobeKnownCategories()
         }
-        await refreshAuthorizationState()
-        await reprobeKnownCategories()
     }
 
     /// 授权已决后补开用药记录、验光处方面板（标准健康数据面板系统不会再弹，也不重走）。
     func requestPerObjectAuthorizationAgain() async {
-        errorMessage = nil
-        let outcome = await health.requestPerObjectAuthorizations(for: HealthMetric.registered)
-        apply(outcome, firstRun: false)
-        await reprobeKnownCategories()
+        await runAuthorization { [self] in
+            errorMessage = nil
+            let outcome = await health.requestPerObjectAuthorizations(for: HealthMetric.registered)
+            apply(outcome, firstRun: false)
+            await reprobeKnownCategories()
+        }
+    }
+
+    /// 首次授权和补开共用的忙状态：一轮没结束（包括面板之间的空档）就不再发起任何授权。
+    private(set) var isAuthorizing = false
+
+    /// 已有授权流程在进行时直接返回 false，不执行 work。internal：供单测。
+    @discardableResult
+    func runAuthorization(_ work: () async -> Void) async -> Bool {
+        guard !isAuthorizing else { return false }
+        isAuthorizing = true
+        defer { isAuthorizing = false }
+        await work()
+        return true
     }
 
     private func apply(_ outcome: PerObjectAuthSequencer.Outcome, firstRun: Bool) {
@@ -175,7 +193,9 @@ final class ExportModel {
     static func authorizationFeedback(_ outcome: PerObjectAuthSequencer.Outcome, firstRun: Bool) -> AuthorizationFeedback {
         switch outcome {
         case .completed:
-            return .status(firstRun ? "授权流程已完成。" : "用药记录和验光处方的授权已更新。")
+            return .status(firstRun ? "授权流程已结束。" : "用药记录和验光处方的授权流程已结束。")
+        case .unavailable:
+            return .error("这台设备不支持健康数据。")
         case .busy:
             return .error("上一个授权请求还没有结束，请稍后再试。如果一直这样，可以重新打开 App。")
         case .unconfirmed(let names):

@@ -187,7 +187,7 @@ final class HealthKitManager {
     /// 只弹逐对象授权面板（用药记录、验光处方）。苹果文档：这类请求每次都会询问用户，
     /// 所以授权已决后也能随时补开；不会重走标准授权。
     func requestPerObjectAuthorizations(for metrics: [HealthMetric]) async -> PerObjectAuthSequencer.Outcome {
-        guard isHealthDataAvailable else { return .completed }
+        guard isHealthDataAvailable else { return .unavailable }
         let targets = Self.perObjectAuthTargets(for: metrics).map {
             PerObjectAuthSequencer.Target(type: $0, name: Self.perObjectDisplayName($0))
         }

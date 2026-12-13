@@ -113,6 +113,38 @@ struct PerObjectAuthSequencerTests {
         #expect(health.requested == [medication.type, medication.type, vision.type])
     }
 
+    @Test func sheetThatDisappearsWithoutCallbackStillTimesOut() async {
+        // 面板短暂出现 → 消失（如切去设置再回来）→ 一直没有回调：恢复有限等待，超时后停下并拒绝重入。
+        let health = FakeHealth()
+        health.holdRequests = true
+        health.isPresenting = true
+        let sequencer = health.makeSequencer()
+        let run = Task { await sequencer.run([medication, vision]) }
+        await waitUntil { health.waitingCount == 1 }
+        try? await Task.sleep(for: .milliseconds(150))   // 面板显示期间远超等待上限，也不能超时
+        health.isPresenting = false
+        #expect(await run.value == .unconfirmed(["用药记录", "验光处方"]))
+        #expect(health.requested == [medication.type])
+        #expect(sequencer.isBusy)
+        #expect(await sequencer.run([medication, vision]) == .busy)
+        health.finishAll()
+        await waitUntil { !sequencer.isBusy }
+        #expect(!sequencer.isBusy)
+    }
+
+    @Test func longVisibleSheetDoesNotTimeOut() async {
+        // 用户在面板上停留远超等待上限，回调来了就算完成。
+        let health = FakeHealth()
+        health.holdRequests = true
+        health.isPresenting = true
+        let sequencer = health.makeSequencer()
+        let run = Task { await sequencer.run([medication]) }
+        await waitUntil { health.waitingCount == 1 }
+        try? await Task.sleep(for: .milliseconds(200))
+        health.finishAll()
+        #expect(await run.value == .completed)
+    }
+
     @Test func occupiedScreenSendsNothing() async {
         // 别的弹层一直占着屏幕：一个请求都不发，两项都未能确认，且不留下占用。
         let health = FakeHealth()
@@ -152,7 +184,10 @@ struct PerObjectAuthSequencerTests {
         #expect(text.hasPrefix("健康数据授权已完成"))
         #expect(text.contains("未能确认「用药记录」「验光处方」的授权是否完成"))
         #expect(!text.contains("没有弹出"))
-        #expect(ExportModel.authorizationFeedback(.completed, firstRun: false) == .status("用药记录和验光处方的授权已更新。"))
+        // 两个面板都取消也会走到 completed，所以只说流程结束，不说授权已更新。
+        #expect(ExportModel.authorizationFeedback(.completed, firstRun: false) == .status("用药记录和验光处方的授权流程已结束。"))
+        #expect(ExportModel.authorizationFeedback(.completed, firstRun: true) == .status("授权流程已结束。"))
+        guard case .error = ExportModel.authorizationFeedback(.unavailable, firstRun: false) else { Issue.record("expected error"); return }
         guard case .error = ExportModel.authorizationFeedback(.busy, firstRun: false) else { Issue.record("expected error"); return }
     }
 }
