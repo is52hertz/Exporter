@@ -38,6 +38,9 @@ final class ExportModel {
     private var readID: UUID?
     /// 仅供测试：每写完一块导出文件（参数为 .partial 暂存文件）在后台线程调用一次。
     var afterArtifactChunk: (@Sendable (URL) throws -> Void)?
+    /// 仅供测试：替换读取个人资料。真实读取是同步的 HealthKit 调用，模拟器上 healthd 慢时会长时间占住线程；
+    /// 用假查询引擎的测试不应依赖它。线上为 nil。
+    var readProfileOverride: (@Sendable () -> ExportProfile)?
     var statusMessage: String?
     var errorMessage: String?
     var showPreview = false {
@@ -629,7 +632,8 @@ final class ExportModel {
         }
         do {
             let health = self.health
-            let profile = await Task.detached(priority: .userInitiated) { health.readProfile() }.value
+            let readProfile = readProfileOverride ?? { health.readProfile() }
+            let profile = await Task.detached(priority: .userInitiated) { readProfile() }.value
             guard !Task.isCancelled else { return noteReadingCancelled() }
             // 旧文件在确认没有取消后才删除：编码期间取消时丢弃新文件，上一份仍可用。
             let artifact = try await Self.produceArtifact(samples: outcome.samples,

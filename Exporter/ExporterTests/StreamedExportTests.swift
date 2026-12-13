@@ -130,9 +130,13 @@ struct StreamedExportTests {
 // MARK: - 写入期间取消
 
 /// 第一次写完一块时记下暂存文件并停住，等测试取消后再放行。
+/// 停住会占住写文件的线程：测试用 defer 保证放行，open() 可重复调用；停住也有 60 秒上限。
 private final class ChunkGate: @unchecked Sendable {
+    private struct TimedOut: Error {}
+
     private let lock = NSLock()
     private let release = DispatchSemaphore(value: 0)
+    private var opened = false
     private var _partialURL: URL?
     private var _partialExisted = false
     private var _calls = 0
@@ -149,23 +153,36 @@ private final class ChunkGate: @unchecked Sendable {
             _partialExisted = FileManager.default.fileExists(atPath: url.path)
             return true
         }
-        if first { release.wait() }
+        if first { _ = release.wait(timeout: .now() + 60) }
     }
 
-    func open() { release.signal() }
+    /// 放行；可重复调用（显式放行 + defer 兜底），只放行一次。
+    func open() {
+        let first = lock.withLock { () -> Bool in
+            defer { opened = true }
+            return !opened
+        }
+        if first { release.signal() }
+    }
 
-    func untilFirstChunk(timeout: Duration = .seconds(60)) async throws {
+    func untilFirstChunk(timeout: Duration = .seconds(60),
+                         sourceLocation: SourceLocation = #_sourceLocation) async throws {
         let deadline = ContinuousClock.now.advanced(by: timeout)
         while calls == 0 {
-            guard ContinuousClock.now < deadline else { throw CancellationError() }
+            guard ContinuousClock.now < deadline else {
+                Issue.record("\(timeout) 内没有写完第一块", sourceLocation: sourceLocation)
+                throw TimedOut()
+            }
             try await Task.sleep(for: .milliseconds(5))
         }
     }
 }
 
+@Suite(.timeLimit(.minutes(2)))
 struct StreamedExportCancellationTests {
     @Test func cancellingProduceArtifactMidWriteRemovesThePartialFile() async throws {
         let gate = ChunkGate()
+        defer { gate.open() }
         let samples = (0..<6000).map { index in
             HealthSample(type: "heartRate", category: "heart", value: 60 + Double(index % 40), stringValue: nil,
                          unit: "count/min", start: Date(timeIntervalSince1970: 1_700_000_000 + Double(index)),
@@ -217,6 +234,7 @@ struct StreamedExportCancellationTests {
                                       backgroundAnchorStore: AnchorStore(defaults: defaults, keyPrefix: "backgroundAnchor"),
                                       queryEngine: fake.engine)
         let model = ExportModel(settings: settings, health: health)
+        model.readProfileOverride = { ExportProfile() }
         defer { if let url = model.exportFileURL { try? FileManager.default.removeItem(at: url) } }
 
         func waitIdle() async throws {
@@ -237,6 +255,7 @@ struct StreamedExportCancellationTests {
 
         // 第二次在写第一块后取消。
         let gate = ChunkGate()
+        defer { gate.open() }
         model.afterArtifactChunk = { gate.afterChunk($0) }
         model.startExport()
         try await gate.untilFirstChunk()
@@ -324,6 +343,7 @@ struct StreamedExportFailureTests {
                                       backgroundAnchorStore: AnchorStore(defaults: defaults, keyPrefix: "backgroundAnchor"),
                                       queryEngine: fake.engine)
         let model = ExportModel(settings: settings, health: health)
+        model.readProfileOverride = { ExportProfile() }
         defer { if let url = model.exportFileURL { try? FileManager.default.removeItem(at: url) } }
 
         func waitIdle() async throws {

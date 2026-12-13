@@ -15,7 +15,9 @@ import Testing
 // MARK: - 测试替身
 
 /// 假查询引擎：按查询决定立即返回、失败或一直阻塞；记录启动与停止，并可在之后手动补发（迟到）回调。
-/// 可让前若干个查询在登记启动后、返回停止动作前挂起（模拟查询已发出但还没拿到停止句柄的窗口）。
+/// 可让指定的一个查询在登记启动后、返回停止动作前挂起（模拟查询已发出但还没拿到停止句柄的窗口）。
+/// 只卡一个启动点：挂起会占住调用它的线程，卡多个时线程不够会让后面的查询启动不了。
+/// 挂起有上限（60 秒），测试异常退出时也不会永久占住线程。
 final class FakeQueryEngine: @unchecked Sendable {
     enum Reply {
         case samples([HKSample])
@@ -40,11 +42,12 @@ final class FakeQueryEngine: @unchecked Sendable {
     private var _calls: [Call] = []
     private var _stopCounts: [Int: Int] = [:]
     private var completions: [Int: @Sendable (Result<[HKSample], Error>) -> Void] = [:]
-    private let holdFirst: Int
+    private let holdCall: Int?
     private let hold = DispatchSemaphore(value: 0)
+    private var released = false
 
-    init(holdFirst: Int = 0, reply: @escaping @Sendable (Call) -> Reply) {
-        self.holdFirst = holdFirst
+    init(holdCall: Int? = nil, reply: @escaping @Sendable (Call) -> Reply) {
+        self.holdCall = holdCall
         self.reply = reply
     }
 
@@ -56,9 +59,13 @@ final class FakeQueryEngine: @unchecked Sendable {
         lock.withLock { self.reply = reply }
     }
 
-    /// 放行挂起在启动中的查询。
+    /// 放行挂起在启动中的查询。可重复调用（例如 defer 兜底），只放行一次。
     func releaseHeld() {
-        for _ in 0..<holdFirst { hold.signal() }
+        let first = lock.withLock { () -> Bool in
+            defer { released = true }
+            return !released
+        }
+        if first, holdCall != nil { hold.signal() }
     }
 
     /// 补发某次查询的回调（模拟停止后系统仍迟到回调，或重复回调）。
@@ -90,7 +97,7 @@ final class FakeQueryEngine: @unchecked Sendable {
             completions[id] = completion
             return (id, self.reply(call))
         }
-        if id < holdFirst { hold.wait() }
+        if id == holdCall { _ = hold.wait(timeout: .now() + 60) }
         switch reply {
         case .samples(let samples):
             let box = UncheckedBox(samples)
@@ -138,7 +145,7 @@ private final class Harness {
     let fake: FakeQueryEngine
     let model: ExportModel
 
-    init(selected: [HealthMetric], holdFirst: Int = 0,
+    init(selected: [HealthMetric], holdCall: Int? = nil,
          reply: @escaping @Sendable (FakeQueryEngine.Call) -> FakeQueryEngine.Reply) {
         defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
@@ -147,11 +154,13 @@ private final class Harness {
         settings.selectedMetrics = Set(selected)
         settings.mode = .incremental
         settings.largeExportThresholdDays = 3
-        fake = FakeQueryEngine(holdFirst: holdFirst, reply: reply)
+        fake = FakeQueryEngine(holdCall: holdCall, reply: reply)
         let health = HealthKitManager(anchorStore: anchors,
                                       backgroundAnchorStore: AnchorStore(defaults: defaults, keyPrefix: "backgroundAnchor"),
                                       queryEngine: fake.engine)
         model = ExportModel(settings: settings, health: health)
+        // 不碰真实 HealthKit（healthd 慢时同步调用会占住线程，拖住同时运行的其他测试）。
+        model.readProfileOverride = { ExportProfile() }
     }
 
     func cleanUp() {
@@ -178,17 +187,26 @@ private final class Harness {
         settings.rangeStart = settings.rangeEnd.addingTimeInterval(-86_400)
     }
 
-    func finished() async {
-        await waitUntil { !self.model.isWorking }
+    func finished(sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        try await waitUntil(sourceLocation: sourceLocation) { !self.model.isWorking }
     }
 }
 
+private struct WaitTimedOut: Error {}
+
+/// 等条件成立；超时就在调用处（sourceLocation 指向写着条件的那一行）记一条失败并抛错结束本测试，
+/// 不再无声地继续执行后面的断言。
 @MainActor
-private func waitUntil(timeout: Duration = .seconds(30), _ condition: () -> Bool) async {
+private func waitUntil(timeout: Duration = .seconds(30), sourceLocation: SourceLocation = #_sourceLocation,
+                       _ condition: () -> Bool) async throws {
     let clock = ContinuousClock()
     let deadline = clock.now.advanced(by: timeout)
-    while !condition() && clock.now < deadline {
-        try? await Task.sleep(for: .milliseconds(5))
+    while !condition() {
+        guard clock.now < deadline else {
+            Issue.record("等待的条件在 \(timeout) 内未满足", sourceLocation: sourceLocation)
+            throw WaitTimedOut()
+        }
+        try await Task.sleep(for: .milliseconds(5))
     }
 }
 
@@ -329,7 +347,7 @@ struct LargeExportPlanTests {
 @MainActor
 struct LargeExportProgressTests {
     /// 刚同步过步数，新加有多年数据的心率：只做 limit 1 的升序探测，就在完整读取前弹确认。
-    @Test func newMetricWithYearsOfDataPromptsBeforeFullRead() async {
+    @Test func newMetricWithYearsOfDataPromptsBeforeFullRead() async throws {
         let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
             if call.anchored { return .block }   // 完整读取（估算）一直不返回
             return call.identifier == identifier("heartRate") ? .samples([oldHeart()]) : .samples([])
@@ -340,7 +358,7 @@ struct LargeExportProgressTests {
 
         h.model.startExport()
         #expect(h.model.isReading)
-        await waitUntil { h.model.confirm != nil || !h.model.isWorking }
+        try await waitUntil { h.model.confirm != nil || !h.model.isWorking }
         #expect(h.model.confirm?.spanText.contains("心率") == true)
         #expect(h.model.confirm?.estimatedCount == nil, "确认出现时完整读取尚未完成")
         let first = h.fake.calls.first
@@ -351,9 +369,9 @@ struct LargeExportProgressTests {
         #expect(first?.ascending == true)
         #expect(h.fake.calls.filter(\.isProbe).count == 1, "有进度的步数不探测")
 
-        await h.finished()
+        try await h.finished()
         h.model.confirmCancel()
-        await waitUntil { h.fake.stopped.count == h.fake.calls.filter(\.anchored).count }
+        try await waitUntil { h.fake.stopped.count == h.fake.calls.filter(\.anchored).count }
         #expect(h.anchors.progress(for: metric("heartRate")) == .none)
         #expect(h.anchors.progressDate(for: metric("stepCount")) == stepProgress)
         #expect(h.settings.lastSyncDate == nil)
@@ -361,13 +379,13 @@ struct LargeExportProgressTests {
     }
 
     /// 新加但没有数据（或未授权读到空）的指标：不提示，直接导出并提交。
-    @Test func newMetricWithNoDataDoesNotPrompt() async {
+    @Test func newMetricWithNoDataDoesNotPrompt() async throws {
         let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { _ in .samples([]) }
         defer { h.cleanUp() }
         h.saveProgress(metric("stepCount"), at: Date().addingTimeInterval(-3600))
 
         h.model.startExport()
-        await waitUntil { h.model.showPreview || h.model.confirm != nil || h.model.errorMessage != nil }
+        try await waitUntil { h.model.showPreview || h.model.confirm != nil || h.model.errorMessage != nil }
         #expect(h.model.confirm == nil)
         #expect(h.model.showPreview)
         #expect(h.fake.calls.contains { $0.isProbe && $0.identifier == identifier("heartRate") })
@@ -375,7 +393,7 @@ struct LargeExportProgressTests {
     }
 
     /// 有进度的、新加有旧数据的、新加没数据的混在一起：只为有旧数据的那项提示。
-    @Test func mixedSelectionPromptsForOldNewMetric() async {
+    @Test func mixedSelectionPromptsForOldNewMetric() async throws {
         let h = Harness(selected: [metric("stepCount"), metric("heartRate"), metric("activeEnergyBurned")]) { call in
             if call.anchored { return .block }
             return call.identifier == identifier("heartRate") ? .samples([oldHeart()]) : .samples([])
@@ -384,17 +402,17 @@ struct LargeExportProgressTests {
         h.saveProgress(metric("stepCount"), at: Date().addingTimeInterval(-3600))
 
         h.model.startExport()
-        await waitUntil { h.model.confirm != nil || !h.model.isWorking }
+        try await waitUntil { h.model.confirm != nil || !h.model.isWorking }
         let text = h.model.confirm?.spanText ?? ""
         #expect(text.contains("心率"))
         #expect(!text.contains(metric("activeEnergyBurned").displayName))
         #expect(h.fake.calls.filter(\.isProbe).count == 2)
-        await h.finished()
+        try await h.finished()
         h.model.confirmCancel()
     }
 
     /// 探测出错（非授权类）：范围未知，按需确认处理。
-    @Test func probeErrorPrompts() async {
+    @Test func probeErrorPrompts() async throws {
         let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
             if call.anchored { return .block }
             return .failure(HKError(.errorDatabaseInaccessible))
@@ -403,9 +421,9 @@ struct LargeExportProgressTests {
         h.saveProgress(metric("stepCount"), at: Date().addingTimeInterval(-3600))
 
         h.model.startExport()
-        await waitUntil { h.model.confirm != nil || !h.model.isWorking }
+        try await waitUntil { h.model.confirm != nil || !h.model.isWorking }
         #expect(h.model.confirm?.spanText.contains("无法确认「心率」的数据范围") == true)
-        await h.finished()
+        try await h.finished()
         h.model.confirmCancel()
     }
 
@@ -434,7 +452,7 @@ struct LargeExportProgressTests {
 
     /// 刚同步过步数，新加用药 / 验光且探测出非授权错误：读前弹「范围未知」，可取消，取消后不写不提交。
     @Test(arguments: ["medicationDoseEvent", "visionPrescription"])
-    func perObjectProbeErrorPromptsWithSyncedSteps(_ raw: String) async {
+    func perObjectProbeErrorPromptsWithSyncedSteps(_ raw: String) async throws {
         let target = metric(raw).sampleType!.identifier
         let h = Harness(selected: [metric("stepCount"), metric(raw)]) { call in
             if call.anchored { return .block }
@@ -445,13 +463,13 @@ struct LargeExportProgressTests {
         h.saveProgress(metric("stepCount"), at: stepProgress)
 
         h.model.startExport()
-        await waitUntil { h.model.confirm != nil || !h.model.isWorking }
+        try await waitUntil { h.model.confirm != nil || !h.model.isWorking }
         #expect(h.model.confirm?.spanText.contains("无法确认「\(metric(raw).displayName)」的数据范围") == true)
         #expect(h.model.confirm?.estimatedCount == nil, "确认出现在完整读取完成之前")
         #expect(h.fake.calls.filter(\.isProbe).count == 1, "有进度的步数不探测")
-        await h.finished()
+        try await h.finished()
         h.model.confirmCancel()
-        await waitUntil { h.fake.stopped.count == h.fake.calls.filter(\.anchored).count }
+        try await waitUntil { h.fake.stopped.count == h.fake.calls.filter(\.anchored).count }
         #expect(h.model.confirm == nil)
         #expect(h.model.exportFileURL == nil)
         #expect(h.settings.lastSyncDate == nil)
@@ -461,7 +479,7 @@ struct LargeExportProgressTests {
 
     /// 刚同步过步数，新加用药 / 验光但明确未授权：不弹提示，直接导出。
     @Test(arguments: ["medicationDoseEvent", "visionPrescription"])
-    func perObjectProbeExplicitUnauthorizedDoesNotPrompt(_ raw: String) async {
+    func perObjectProbeExplicitUnauthorizedDoesNotPrompt(_ raw: String) async throws {
         let target = metric(raw).sampleType!.identifier
         let h = Harness(selected: [metric("stepCount"), metric(raw)]) { call in
             call.identifier == target ? .failure(HKError(.errorAuthorizationDenied)) : .samples([])
@@ -470,13 +488,13 @@ struct LargeExportProgressTests {
         h.saveProgress(metric("stepCount"), at: Date().addingTimeInterval(-3600))
 
         h.model.startExport()
-        await waitUntil { h.model.showPreview || h.model.confirm != nil || h.model.errorMessage != nil }
+        try await waitUntil { h.model.showPreview || h.model.confirm != nil || h.model.errorMessage != nil }
         #expect(h.model.confirm == nil)
         #expect(h.model.showPreview)
     }
 
     /// 探测遇到授权未决：与读取时一样视为读不到（空），不提示。
-    @Test func probeAuthorizationErrorCountsAsEmpty() async {
+    @Test func probeAuthorizationErrorCountsAsEmpty() async throws {
         let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
             call.identifier == identifier("heartRate") ? .failure(HKError(.errorAuthorizationNotDetermined)) : .samples([])
         }
@@ -484,13 +502,13 @@ struct LargeExportProgressTests {
         h.saveProgress(metric("stepCount"), at: Date().addingTimeInterval(-3600))
 
         h.model.startExport()
-        await waitUntil { h.model.showPreview || h.model.confirm != nil || h.model.errorMessage != nil }
+        try await waitUntil { h.model.showPreview || h.model.confirm != nil || h.model.errorMessage != nil }
         #expect(h.model.confirm == nil)
         #expect(h.model.showPreview)
     }
 
     /// 兜底：探测为空，但读取时已有补录的多年数据 → 读后改弹确认（条数已知），不写文件、不提交；取消后仍不提交。
-    @Test func postReadCheckCatchesBackfillAfterProbe() async {
+    @Test func postReadCheckCatchesBackfillAfterProbe() async throws {
         let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
             guard call.anchored else { return .samples([]) }
             return call.identifier == identifier("heartRate")
@@ -502,11 +520,11 @@ struct LargeExportProgressTests {
         h.saveProgress(metric("stepCount"), at: stepProgress)
 
         h.model.startExport()
-        await waitUntil { h.model.confirm != nil || !h.model.isWorking }
+        try await waitUntil { h.model.confirm != nil || !h.model.isWorking }
         #expect(h.model.confirm?.estimatedCount == 2)
         #expect(h.model.confirm?.spanText.contains("心率") == true)
         #expect(h.model.exportFileURL == nil)
-        await h.finished()
+        try await h.finished()
 
         h.model.confirmCancel()
         #expect(h.anchors.progress(for: metric("heartRate")) == .none)
@@ -516,7 +534,7 @@ struct LargeExportProgressTests {
     }
 
     /// 确认「继续全部」后才提交：每个指标记下自己的进度时间。
-    @Test func continueAllRecordsPerMetricProgressTime() async {
+    @Test func continueAllRecordsPerMetricProgressTime() async throws {
         let now = Date()
         let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
             call.identifier == identifier("heartRate") ? .samples([oldHeart()]) : .samples([])
@@ -525,11 +543,11 @@ struct LargeExportProgressTests {
         h.saveProgress(metric("stepCount"), at: now.addingTimeInterval(-3600))
 
         h.model.startExport()
-        await waitUntil { h.model.confirm?.estimatedCount != nil }
-        await h.finished()
+        try await waitUntil { h.model.confirm?.estimatedCount != nil }
+        try await h.finished()
         let started = Date()
         h.model.confirmContinueAll()
-        await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
+        try await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
         #expect(h.model.showPreview)
         #expect(h.model.errorMessage == nil)
         let heart = h.anchors.progressDate(for: metric("heartRate"))
@@ -540,7 +558,7 @@ struct LargeExportProgressTests {
     }
 
     /// 选「仅最近」：用同一批指标按日期段读取，不推进任何进度，也不刷新上次同步。
-    @Test func recentOnlyCommitsNoProgress() async {
+    @Test func recentOnlyCommitsNoProgress() async throws {
         let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
             call.identifier == identifier("heartRate") ? .samples([oldHeart()]) : .samples([])
         }
@@ -549,12 +567,12 @@ struct LargeExportProgressTests {
         h.saveProgress(metric("stepCount"), at: stepProgress)
 
         h.model.startExport()
-        await waitUntil { h.model.confirm?.estimatedCount != nil }
-        await h.finished()
+        try await waitUntil { h.model.confirm?.estimatedCount != nil }
+        try await h.finished()
         let before = h.fake.calls.count
         h.settings.selectedMetrics = [metric("bodyMass")]   // 弹层期间改选择不影响这次导出
         h.model.confirmRecentOnly()
-        await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
+        try await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
         #expect(h.model.showPreview)
         let recent = Array(h.fake.calls.dropFirst(before))
         #expect(recent.allSatisfy { !$0.anchored && $0.limit == HKObjectQueryNoLimit }, "仅最近应走日期段查询")
@@ -574,7 +592,7 @@ struct LargeExportProgressTests {
         let text = h.model.confirm?.spanText ?? ""
         #expect(text.contains("无法确定上次同步时间"))
         #expect(!text.contains("尚未同步") && !text.contains("全部历史"))
-        await waitUntil { h.model.confirm?.estimatedCount != nil }
+        try await waitUntil { h.model.confirm?.estimatedCount != nil }
         let read = h.fake.calls.first { $0.anchored }
         #expect(read?.anchor == HKQueryAnchor(fromValue: 3), "实际查询应带上旧 anchor")
         #expect(!h.fake.calls.contains { $0.isProbe }, "有旧 anchor 的指标不探测")
@@ -582,7 +600,7 @@ struct LargeExportProgressTests {
     }
 
     /// 进度损坏、只选这一项：没有可用进度，读取前就按全部历史提示。
-    @Test func corruptAnchorPromptsBeforeReading() async {
+    @Test func corruptAnchorPromptsBeforeReading() async throws {
         let h = Harness(selected: [metric("heartRate")]) { _ in .block }
         defer { h.cleanUp() }
         h.defaults.set(Data("broken".utf8), forKey: "anchor.heartRate")
@@ -590,9 +608,9 @@ struct LargeExportProgressTests {
 
         h.model.startExport()
         #expect(h.model.confirm?.spanText == ExportModel.noProgressText)
-        await waitUntil { !h.fake.calls.isEmpty }
+        try await waitUntil { !h.fake.calls.isEmpty }
         h.model.confirmCancel()
-        await waitUntil { h.fake.stopped.count == h.fake.calls.count }
+        try await waitUntil { h.fake.stopped.count == h.fake.calls.count }
     }
 
     /// 探测期间取消（含 12 项并行窗口）：不启动第 13 项探测，不读取、不写文件、不提交。
@@ -603,11 +621,11 @@ struct LargeExportProgressTests {
         h.saveProgress(metric("heartRate"), at: progress)
 
         h.model.startExport()
-        await waitUntil { h.fake.calls.count >= 12 }
+        try await waitUntil { h.fake.calls.count >= 12 }
         #expect(h.fake.calls.count == 12)
         #expect(h.fake.calls.allSatisfy { $0.isProbe })
         h.model.cancelReading()
-        await h.finished()
+        try await h.finished()
         try await Task.sleep(for: .milliseconds(100))
         #expect(h.fake.calls.count == 12)
         #expect(h.fake.stopped == Set(0..<12))
@@ -629,10 +647,10 @@ struct LargeExportProgressTests {
 
         h.model.startExport()
         #expect(h.model.confirm == nil)
-        await waitUntil { h.fake.calls.count >= 12 }
+        try await waitUntil { h.fake.calls.count >= 12 }
         #expect(h.fake.calls.allSatisfy { $0.anchored })
         h.model.cancelReading()
-        await h.finished()
+        try await h.finished()
         try await Task.sleep(for: .milliseconds(100))
         #expect(h.fake.calls.count == 12)
         #expect(h.fake.stopped == Set(0..<12))
@@ -644,13 +662,13 @@ struct LargeExportProgressTests {
     }
 
     /// 全部跳过：不生成文件、不报成功、不刷新上次同步；上一次成功的状态提示被清掉。
-    @Test func allSkippedAfterSuccessClearsStatusAndCommitsNothing() async {
+    @Test func allSkippedAfterSuccessClearsStatusAndCommitsNothing() async throws {
         let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { _ in .samples([]) }
         defer { h.cleanUp() }
         for m in [metric("stepCount"), metric("heartRate")] { h.saveProgress(m, at: Date().addingTimeInterval(-3600)) }
 
         h.model.startExport()
-        await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
+        try await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
         #expect(h.model.statusMessage?.hasPrefix("读取到") == true)
         let firstFile = h.model.exportFileURL
         let lastSync = h.settings.lastSyncDate
@@ -659,7 +677,7 @@ struct LargeExportProgressTests {
 
         h.fake.setReply { _ in .failure(HKError(.errorAuthorizationNotDetermined)) }
         h.model.startExport()
-        await h.finished()
+        try await h.finished()
         #expect(h.model.errorMessage == "所选指标都无法读取（可能未授权），没有生成文件，也没有更新同步进度。")
         #expect(h.model.statusMessage == nil, "不能还显示上一次的成功")
         #expect(!h.model.showPreview)
@@ -669,7 +687,7 @@ struct LargeExportProgressTests {
     }
 
     /// 日期段模式全部跳过：同样不生成 0 条文件。
-    @Test func allSkippedDateRangeWritesNoFile() async {
+    @Test func allSkippedDateRangeWritesNoFile() async throws {
         let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { _ in
             .failure(HKError(.errorAuthorizationNotDetermined))
         }
@@ -678,14 +696,14 @@ struct LargeExportProgressTests {
 
         h.model.startExport()
         #expect(h.model.confirm == nil)
-        await h.finished()
+        try await h.finished()
         #expect(h.model.errorMessage == "所选指标都无法读取（可能未授权），没有生成文件。")
         #expect(!h.model.showPreview)
         #expect(h.model.exportFileURL == nil)
     }
 
     /// 「仅最近」全部跳过：同样不生成 0 条文件。
-    @Test func allSkippedRecentOnlyWritesNoFile() async {
+    @Test func allSkippedRecentOnlyWritesNoFile() async throws {
         let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { _ in
             .failure(HKError(.errorAuthorizationNotDetermined))
         }
@@ -693,22 +711,22 @@ struct LargeExportProgressTests {
 
         h.model.startExport()
         #expect(h.model.confirm?.spanText == ExportModel.noProgressText)
-        await waitUntil { h.model.confirm?.estimatedCount != nil }
+        try await waitUntil { h.model.confirm?.estimatedCount != nil }
         h.model.confirmRecentOnly()
-        await h.finished()
+        try await h.finished()
         #expect(h.model.errorMessage == "所选指标都无法读取（可能未授权），没有生成文件。")
         #expect(!h.model.showPreview)
         #expect(h.model.exportFileURL == nil)
     }
 
     /// 指标正常读取但没有数据：合法的空结果照常生成文件。
-    @Test func legitimateEmptyResultStillExports() async {
+    @Test func legitimateEmptyResultStillExports() async throws {
         let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { _ in .samples([]) }
         defer { h.cleanUp() }
         h.useShortRange()
 
         h.model.startExport()
-        await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
+        try await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
         #expect(h.model.showPreview)
         #expect(h.model.errorMessage == nil)
         #expect(h.model.sampleCount == 0)
@@ -730,7 +748,7 @@ struct EstimateCancellationTests {
         let health = HealthKitManager(anchorStore: AnchorStore(defaults: defaults), queryEngine: fake.engine)
         let metrics = thirteen
         let task = Task { try await health.fetch(metrics: metrics, mode: .incremental, start: nil, end: nil) }
-        await waitUntil { fake.calls.count >= 12 }
+        try await waitUntil { fake.calls.count >= 12 }
         #expect(fake.calls.count == 12)
 
         task.cancel()
@@ -753,7 +771,7 @@ struct EstimateCancellationTests {
         let health = HealthKitManager(queryEngine: fake.engine)
         let metrics = thirteen
         let task = Task { try await health.probeOldest(metrics) }
-        await waitUntil { fake.calls.count >= 12 }
+        try await waitUntil { fake.calls.count >= 12 }
         #expect(fake.calls.count == 12)
         #expect(fake.calls.allSatisfy {
             !$0.anchored && $0.limit == 1 && $0.sortKey == HKSampleSortIdentifierStartDate && $0.ascending == true
@@ -800,14 +818,14 @@ struct EstimateCancellationTests {
         let health = HealthKitManager(queryEngine: fake.engine)
         let metrics = [metric("visionPrescription"), metric("medicationDoseEvent")]
         let task = Task { try await health.fetch(metrics: metrics, mode: .range, start: nil, end: nil) }
-        await waitUntil { fake.calls.count == 2 }
+        try await waitUntil { fake.calls.count == 2 }
         task.cancel()
         let result = await task.result
         #expect(throws: CancellationError.self) { try result.get() }
     }
 
     /// 已取消的任务不启动查询。
-    @Test func alreadyCancelledFetchStartsNothing() async {
+    @Test func alreadyCancelledFetchStartsNothing() async throws {
         let fake = FakeQueryEngine { _ in .block }
         let health = HealthKitManager(queryEngine: fake.engine)
         let task = Task {
@@ -859,11 +877,11 @@ struct EstimateCancellationTests {
         defer { h.cleanUp() }
         h.model.startExport()
         #expect(h.model.confirm != nil)
-        await waitUntil { h.fake.calls.count >= 12 }
+        try await waitUntil { h.fake.calls.count >= 12 }
         #expect(h.fake.calls.count == 12)
 
         h.model.confirmCancel()
-        await waitUntil { h.fake.stopped.count == 12 }
+        try await waitUntil { h.fake.stopped.count == 12 }
         #expect(h.fake.stopped == Set(0..<12))
         try await Task.sleep(for: .milliseconds(100))
         #expect(h.fake.calls.count == 12)
@@ -877,11 +895,11 @@ struct EstimateCancellationTests {
         defer { h.cleanUp() }
 
         h.model.startExport()
-        await waitUntil { h.fake.calls.count == 2 }
+        try await waitUntil { h.fake.calls.count == 2 }
         h.fake.setReply { _ in .samples([]) }
         h.model.confirmCancel()
         h.model.startExport()          // 不等旧查询停止，立刻重开
-        await waitUntil { h.model.confirm?.estimatedCount != nil }
+        try await waitUntil { h.model.confirm?.estimatedCount != nil }
         #expect(h.model.confirm?.estimatedCount == 0)
         #expect(h.fake.calls.count == 4)
         #expect(h.fake.stopCounts == [0: 1, 1: 1])
@@ -898,15 +916,18 @@ struct EstimateCancellationTests {
     }
 
     /// 旧查询已登记启动、还没交回停止动作时取消并立刻重开（连续两次）：放行前新一轮不启动任何查询；
-    /// 放行后旧查询各停止一次，最后一轮正常完成。
-    @Test func restartAfterCancelWaitsForOldRoundToWindDown() async throws {
-        let h = Harness(selected: [metric("stepCount"), metric("heartRate")], holdFirst: 2) { call in
+    /// 放行后旧查询各停止一次，最后一轮正常完成。只卡第一个查询的启动点；第二个正常启动（一直不返回）。
+    @Test(.timeLimit(.minutes(2)))
+    func restartAfterCancelWaitsForOldRoundToWindDown() async throws {
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")], holdCall: 0) { call in
             call.id < 2 ? .block : .samples([])
         }
         defer { h.cleanUp() }
+        // 断言失败或等待超时提前退出时也放行，不留下被占住的线程。
+        defer { h.fake.releaseHeld() }
 
         h.model.startExport()
-        await waitUntil { h.fake.calls.count == 2 }
+        try await waitUntil { h.fake.calls.count == 2 }
         h.model.confirmCancel()
         h.model.startExport()
         h.model.confirmCancel()
@@ -916,7 +937,7 @@ struct EstimateCancellationTests {
         #expect(h.model.confirm?.estimatedCount == nil)
 
         h.fake.releaseHeld()
-        await waitUntil { h.model.confirm?.estimatedCount != nil }
+        try await waitUntil { h.model.confirm?.estimatedCount != nil }
         #expect(h.model.confirm?.estimatedCount == 0)
         try await Task.sleep(for: .milliseconds(100))
         #expect(h.fake.calls.count == 4, "中间被取消的一轮不启动查询，只有最后一轮启动")

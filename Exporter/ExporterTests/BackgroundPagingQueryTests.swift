@@ -46,6 +46,41 @@ nonisolated final class FakeAnchoredStore: @unchecked Sendable {
     var calls: [(type: String, limit: Int)] { lock.withLock { _calls } }
     var cancelledCalls: Int { lock.withLock { _cancelledCalls } }
 
+    /// 事件等待：查询开始、挂起的查询因取消结束。测试按事件推进，不轮询。
+    private var callWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    private var cancelWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    /// 等到累计已开始 count 次查询。
+    func untilCallsStarted(_ count: Int) async {
+        await withCheckedContinuation { continuation in
+            let ready = lock.withLock { () -> Bool in
+                guard _calls.count < count else { return true }
+                callWaiters.append((count, continuation))
+                return false
+            }
+            if ready { continuation.resume() }
+        }
+    }
+
+    /// 等到累计有 count 次挂起的查询因取消结束。
+    func untilCancelled(_ count: Int) async {
+        await withCheckedContinuation { continuation in
+            let ready = lock.withLock { () -> Bool in
+                guard _cancelledCalls < count else { return true }
+                cancelWaiters.append((count, continuation))
+                return false
+            }
+            if ready { continuation.resume() }
+        }
+    }
+
+    private static func takeReady(_ waiters: inout [(count: Int, continuation: CheckedContinuation<Void, Never>)],
+                                  reached current: Int) -> [CheckedContinuation<Void, Never>] {
+        let ready = waiters.filter { $0.count <= current }.map(\.continuation)
+        waiters.removeAll { $0.count <= current }
+        return ready
+    }
+
     func set(_ type: HKSampleType, records: [Record], offset: Int) {
         lock.withLock {
             self.records[type.identifier] = records
@@ -67,9 +102,10 @@ nonisolated final class FakeAnchoredStore: @unchecked Sendable {
     }
 
     private func run(_ type: HKSampleType, anchor: HKQueryAnchor?, limit: Int) async throws -> HealthKitManager.BackgroundBatch {
-        let (index, batch) = lock.withLock { () -> (Int, HealthKitManager.BackgroundBatch) in
+        let (index, batch, started) = lock.withLock { () -> (Int, HealthKitManager.BackgroundBatch, [CheckedContinuation<Void, Never>]) in
             let index = _calls.count
             _calls.append((type.identifier, limit))
+            let started = Self.takeReady(&callWaiters, reached: _calls.count)
             let all = records[type.identifier] ?? []
             let offset = offsets[type.identifier] ?? 0
             let start = anchor.flatMap { anchor in (0...all.count).first { HKQueryAnchor(fromValue: offset + $0) == anchor } } ?? 0
@@ -84,13 +120,18 @@ nonisolated final class FakeAnchoredStore: @unchecked Sendable {
             }
             let end = start + slice.count
             let newAnchor: HKQueryAnchor? = _stuckTypes.contains(type.identifier) ? anchor : HKQueryAnchor(fromValue: offset + end)
-            return (index, .init(samples: samples, deletedCount: deleted, newAnchor: newAnchor))
+            return (index, .init(samples: samples, deletedCount: deleted, newAnchor: newAnchor), started)
         }
+        started.forEach { $0.resume() }
         if index == hangOnCall {
             do {
                 try await Task.sleep(for: .seconds(3600))
             } catch {
-                lock.withLock { _cancelledCalls += 1 }
+                let stopped = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                    _cancelledCalls += 1
+                    return Self.takeReady(&cancelWaiters, reached: _cancelledCalls)
+                }
+                stopped.forEach { $0.resume() }
                 throw error
             }
         }
@@ -237,12 +278,16 @@ nonisolated struct BackgroundPagingQueryTests {
     }
 
     /// 第二页查询挂起时取消：第一页已提交，第二页不提交、不再发送，挂起的查询随取消结束，回调一次。
+    /// 等假查询明确报告第二页已开始再取消，再以「挂起的查询因取消结束」事件确认停止；
+    /// 时钟注入测试时钟，不会因为真实时间流逝被 25 秒期限提前拦下。
     @MainActor
-    @Test func cancelDuringSecondPageKeepsFirstPageOnly() async throws {
+    @Test(.timeLimit(.minutes(2)))
+    func cancelDuringSecondPageKeepsFirstPageOnly() async throws {
         let c = try Context()
         c.fake.set(Self.stepType, records: Self.steps(5), offset: 0)
         c.fake.hangOnCall = 1
         let sends = SendCounter()
+        let clock = TestClock()
         let push = BackgroundPush(
             configuration: { .init(metrics: [Self.step], endpoint: "https://example.test/health", backupEndpoint: "",
                                    authorizationHeader: "", includeUUID: false) },
@@ -255,16 +300,17 @@ nonisolated struct BackgroundPagingQueryTests {
             device: .init(model: "Simulator", os: "iOS"),
             batchingDelay: .zero,
             waitForDeadline: { _ in try await Task.sleep(for: .seconds(3600)) },
+            now: clock.read,
             pageSize: 3)
         var completions = 0
         let worker = push.notify { completions += 1 }
-        for _ in 0..<1000 where c.fake.calls.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(c.fake.calls.count == 2)
+        await c.fake.untilCallsStarted(2)
+        #expect(c.fake.calls.count == 2, "第二页的查询已开始")
         #expect(sends.value == 1)
         push.cancel()
         await worker?.value
         #expect(completions == 1)
-        for _ in 0..<1000 where c.fake.cancelledCalls < 1 { try await Task.sleep(for: .milliseconds(10)) }
+        await c.fake.untilCancelled(1)
         #expect(c.fake.cancelledCalls == 1, "挂起的查询随取消结束")
         #expect(sends.value == 1)
         #expect(c.background.anchor(for: Self.step) == c.fake.anchor(Self.stepType, at: 3), "只保存第一页的进度")

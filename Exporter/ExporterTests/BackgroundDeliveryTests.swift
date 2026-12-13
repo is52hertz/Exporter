@@ -119,12 +119,18 @@ final class DeliveryHarness {
         return env
     }
 
+    struct WaitTimedOut: Error {}
+
+    /// 等条件成立；超时在调用处（写着条件的那一行）记失败并抛错结束测试，不继续执行后面的断言。
     func waitUntil(_ condition: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
-        for _ in 0..<1000 {
-            if condition() { return }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while !condition() {
+            guard ContinuousClock.now < deadline else {
+                Issue.record("等待的条件在 30 秒内未满足", sourceLocation: sourceLocation)
+                throw WaitTimedOut()
+            }
             try await Task.sleep(for: .milliseconds(10))
         }
-        Issue.record("条件在 10 秒内未满足", sourceLocation: sourceLocation)
     }
 
     /// 让已排队的主线程工作跑完（读取完成后的复核、入队等）。
