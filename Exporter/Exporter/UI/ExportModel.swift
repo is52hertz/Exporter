@@ -325,7 +325,7 @@ final class ExportModel {
     }
 
     /// 所选指标都没有可用 anchor 时的提示（读取会从头开始）。
-    static let noProgressText = "所选指标没有可用的同步进度，本次将导出全部历史数据，可能较多。"
+    static let noProgressText = "所选指标没有可用的导出进度，本次将导出全部历史数据，可能较多。"
 
     /// 按快照决定是否先弹大导出确认。增量模式按所选指标里最旧的进度时间估算跨度；
     /// 旧版本保存、没有时间的 anchor 仍然有效（读取只取其后新增），但时间未知，按中性说明提示；
@@ -354,15 +354,15 @@ final class ExportModel {
             guard !dated.isEmpty || !undated.isEmpty else { return .confirm(spanText: noProgressText) }
             var parts: [String] = []
             if let oldest = dated.min(), now.timeIntervalSince(oldest) > threshold {
-                parts.append("本次将导出自上次同步约 \(days(now.timeIntervalSince(oldest))) 天的数据。")
+                parts.append("本次将导出自上次导出约 \(days(now.timeIntervalSince(oldest))) 天的数据。")
             }
             if !undated.isEmpty {
                 let who = undated.count == metrics.count ? "所选指标" : "部分指标"
-                parts.append("\(who)无法确定上次同步时间，本次增量可能较多。")
+                parts.append("\(who)无法确定上次导出时间，本次增量可能较多。")
             }
             guard !parts.isEmpty else { return .direct(unprogressed: Set(none)) }
             if !none.isEmpty {
-                parts.append("另有\(metricList(none))还没有同步进度，将导出全部历史。")
+                parts.append("另有\(metricList(none))还没有导出进度，将导出全部历史。")
             }
             return .confirm(spanText: parts.joined())
         }
@@ -405,7 +405,7 @@ final class ExportModel {
     nonisolated static func probeConfirmText(old: [HealthMetric], unknown: [HealthMetric]) -> String {
         var parts: [String] = []
         if !old.isEmpty {
-            parts.append("\(metricList(old))还没有同步进度，本次将导出全部历史数据，可能较多。")
+            parts.append("\(metricList(old))还没有导出进度，本次将导出全部历史数据，可能较多。")
         }
         if !unknown.isEmpty {
             parts.append("无法确认\(metricList(unknown))的数据范围，可能较多。")
@@ -623,7 +623,7 @@ final class ExportModel {
                     confirmMetrics = metrics
                     pendingOutcome = outcome
                     confirm = LargeExportConfirm(
-                        spanText: "\(Self.metricList(history))还没有同步进度，本次将导出全部历史数据，可能较多。",
+                        spanText: "\(Self.metricList(history))还没有导出进度，本次将导出全部历史数据，可能较多。",
                         estimatedCount: outcome.samples.count, recentDays: snap.thresholdDays)
                     return
                 }
@@ -656,7 +656,7 @@ final class ExportModel {
         if allSkipped || (isFullIncremental && outcome.pendingAnchors.isEmpty) {
             statusMessage = nil
             errorMessage = isFullIncremental
-                ? "所选指标都无法读取（可能未授权），没有生成文件，也没有更新同步进度。"
+                ? "所选指标都无法读取（可能未授权），没有生成文件，也没有更新导出进度。"
                 : "所选指标都无法读取（可能未授权），没有生成文件。"
             return
         }
@@ -889,7 +889,7 @@ final class ExportModel {
         return url == kept
     }
 
-    static let recoverableMissingMessage = "上次未发送成功的文件已不在，可以按日期段重新导出。"
+    static let recoverableMissingMessage = "上次保留的文件已不在，可改选「指定时间段」重新导出。"
 
     /// 重新打开待恢复的文件：只打开预览，不发送；是否再发由用户在预览里点「发送到 API」决定。
     func reopenRecoverableExport() async {

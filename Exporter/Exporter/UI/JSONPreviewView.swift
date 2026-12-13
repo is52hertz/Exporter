@@ -124,7 +124,7 @@ struct JSONPreviewView: View {
                 }
                 if !Self.isSuccess(outcome.result) {
                     // 已导出 ≠ 已送达：文件仍在本机，不会自动重发。
-                    Text("文件已保留，可点「分享」存储，或稍后在首页重新打开；也可以按日期段重新导出。")
+                    Text("文件已保留，可点右上角分享保存，或稍后在首页重新打开；也可改选「指定时间段」重新导出。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -137,10 +137,15 @@ struct JSONPreviewView: View {
             .padding(.vertical, 8)
         } else if model.isPreviewingRecoverableExport, let kept = model.settings.recoverableExport {
             Group {
-                if let host = kept.destinationHost {
-                    Text("上次未发送成功的文件 · 原发送目标 \(host)")
-                } else {
-                    Text("上次未发送成功的文件")
+                switch (kept.outcome, kept.destinationHost) {
+                case (.failure, let host?):
+                    Text("上次发送失败的文件 · 原发送地址 \(host)")
+                case (.failure, nil):
+                    Text("上次发送失败的文件")
+                case (.deliveryUnconfirmed, let host?):
+                    Text("上次未确认送达的文件 · 原发送地址 \(host) · 再发可能重复")
+                case (.deliveryUnconfirmed, nil):
+                    Text("上次未确认送达的文件 · 再发可能重复")
                 }
             }
             .font(.footnote)

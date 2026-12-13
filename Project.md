@@ -133,7 +133,7 @@ ExporterTests/ExporterTests.swift   JSONExporter 单测（Swift Testing）
 2. **性能**：各指标查询用 `withThrowingTaskGroup` 并行（原为串行 for）。
 3. **授权按钮可再触发**：HealthKit 面板系统只弹一次。用 `getRequestStatusForAuthorization` 判断——未决弹面板；已决（`.unnecessary`）弹说明 alert + 「去设置」（`openSettingsURLString`）。按钮文案动态。
 4. **轻量探测显示状态**：授权后/进入时并行跑 limit=1 查询（`probeLatest`），保守标注每个指标「最近 X」/「无数据或未授权」。
-5. **增量显示上次同步**：`AppSettings.lastSyncDate` 持久化，增量模式显示「上次同步：X」/「尚未同步过（将导出全部历史）」。
+5. **增量显示上次同步**：`AppSettings.lastSyncDate` 持久化，增量模式显示「上次导出：X」/「尚未导出过（将导出全部历史）」（原为「上次同步」，11 中改名；手动增量确认与跳过提示里的「上次同步 / 同步进度」也统一为「上次导出 / 导出进度」，后台推送的表述不变）。
 6. **大导出确认弹层**：导出跨度 > 阈值（`largeExportThresholdDays`，默认 3 天，设置里可配）时，弹自定义弹层（非系统 alert，因 alert 文案弹出后不可更新）：先显示「估算中…」，有上限的计数查询返回后异步填入「约 N 条样本」（某项数到上限时显示「至少 N 条样本」，见 §6「估算有上限」）；按钮 **继续全部 / 仅最近 N 天 / 取消**。增量模式的跨度按**所选指标里最旧的进度时间**估算（`AnchorStore` 保存 anchor 时同时记下该指标的读取时间）。进度三态：没有可用 anchor（从未保存或解档失败，读取从头开始）/ 旧版无时间（anchor 仍有效、读取只取其后新增，按「无法确定上次同步时间，本次增量可能较多」提示）/ 带时间。所选指标都没有可用 anchor 按全部历史提示；部分指标没有可用 anchor 时，先对这些指标各做一次 limit 1、开始时间升序的探测（同样受 12 项窗口与取消约束），最早样本早于阈值或探测出错（除明确的授权未决 / 被拒外的任何查询错误，逐对象类型也一样，不沿用完整读取对逐对象类型的宽松跳过）就在完整读取前弹确认，空结果和明确未授权不提示；读后再检查一次作兜底（探测后补录的情况）。确认、「继续全部」与「仅最近」用同一批指标快照。读取 / 生成文件期间首页显示「取消」，取消后不写文件、不提交。本次所选指标全部被明确跳过（未授权）时，各模式都不生成文件、不报成功。
 
 ### 导出提速 + Schema v2（本轮）
@@ -156,7 +156,7 @@ ExporterTests/ExporterTests.swift   JSONExporter 单测（Swift Testing）
 
 - **并发隔离**：工程全局默认 MainActor。只把「纯数据 + 查询 + 编码 + 网络」标 `nonisolated`/`Sendable` 移出主线程；UI 状态类（`ExportModel`/`AppSettings`/`HealthKitManager` 的可观察状态）保持 `@MainActor`。`@MainActor` class 隐式 `Sendable`，可在任务组捕获 `self`。`HealthKitManager` 的 `healthStore`/`anchorStore` 用 `nonisolated let`（二者 Sendable/线程安全）以便后台查询方法访问。目标：编译零警告（Swift 5 模式下隔离冲突仅警告）。
 - **anchor 延迟提交**（重要正确性）：读取（包括读后兜底弹确认时已读完的结果）不能立即落盘 anchor；若此时立即落盘 anchor，用户点「取消」后 anchor 已错误前移 → 下次增量漏数据。故 `fetchIncremental` **不落盘 anchor**，把新 anchor 归档为 `Data` 随 `FetchOutcome` 带回；只有用户确认「继续全部」/小跨度直接导出时才 `health.commit(outcome)` 落盘并更新 `lastSyncDate`。「仅最近 N 天」「取消」都不动 anchor/lastSyncDate。增量读取没有任何指标拿到 anchor（如全部未授权被跳过）时不生成文件、不报成功、不更新 lastSyncDate。anchor 以 `Data` 跨任务边界传递，保持 `Sendable` 零警告。
-- **已导出 ≠ 已送达、发送失败可恢复**（11）：手动增量在文件写成时提交进度（离线导出约定不变），首页文案改为「上次导出」。手动发送真的发起过 POST 却没有成功（失败或结果未确认）时，预览提示文件已保留、可分享或按日期段重新导出，**不自动重发**；这份文件记为待恢复（`AppSettings.recoverableExport`，只存文件名、摘要和原发送目标主机名），保留 72 小时（`RecoverableExport.retention`，产品可另定），首页显示「上次未发送成功的文件」，点按只重新打开预览，是否再发由用户点「发送到 API」决定；再发成功即清除标记。只保留最近一份，新导出不删它。
+- **已导出 ≠ 已送达、发送失败可恢复**（11）：手动增量在文件写成时提交进度（离线导出约定不变），首页文案改为「上次导出」。手动发送真的发起过 POST 却没有成功（失败或结果未确认）时，预览提示文件已保留、可分享或按日期段重新导出，**不自动重发**；这份文件记为待恢复（`AppSettings.recoverableExport`，只存文件名、摘要和原发送地址的主机名），保留 72 小时（`RecoverableExport.retention`，产品可另定），首页按结果显示「上次发送失败的文件」或「上次未确认送达的文件」（后者在重新打开的预览里注明「再发可能重复」，因为接收端可能已经收到），点按只重新打开预览，是否再发由用户点「发送到 API」决定；再发成功即清除标记。只保留最近一份，新导出不删它。
 - **导出文件目录**（11）：`Application Support/Exports`（`ExportFileStore`），不进备份，目录和文件显式 `FileProtectionType.completeUntilFirstUserAuthentication`（锁屏后正在进行的上传仍需读文件，`complete` 会让它中断）。启动时 `cleanUpExportFiles()` 删除过期文件（含 `.partial` 和旧版本留在 tmp 的 `HealthExport-*.json`），跳过当前预览 / 分享的文件、正在上传的文件（`sendingFileURL`）、保留期内的待恢复文件，以及 60 秒内改过的文件（防止与刚开始的写入竞争）。
 - **估算有上限**（08b，取代原「不双查」）：确认弹层的条数只用有上限的查询数出来（`HealthKitManager.estimate`：增量为从当前进度起的 anchored 查询、日期段为同谓词样本查询，每项 limit `estimateLimitPerMetric` = 2000，只计数不转换，受 12 项窗口与取消约束），决定前不再读取全部样本；数到上限的显示「至少 N 条」。「继续全部」才完整读取一次（可取消、接在任务链上）。读后兜底弹出的确认已有完整结果（`pendingOutcome`），「继续全部」直接复用、不重复查询。
 - **「仅最近 N 天」语义**：走 `mode: .range`、`[now-N, now]` 局部读取，不推进 anchor、不更新 lastSyncDate，保持增量语义干净。

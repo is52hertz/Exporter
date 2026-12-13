@@ -18,7 +18,7 @@ nonisolated struct RecoverableExport: Codable, Equatable, Sendable {
     /// 标记为待恢复的时间（发送没有成功的时刻），保留期从这里算。
     let keptAt: Date
     let outcome: Outcome
-    /// 原发送目标（当时主地址的主机名）。
+    /// 原发送地址（当时主地址的主机名）。
     let destinationHost: String?
     let sampleCount: Int
     let byteCount: Int

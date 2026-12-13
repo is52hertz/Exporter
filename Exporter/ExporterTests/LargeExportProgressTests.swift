@@ -294,14 +294,14 @@ struct LargeExportPlanTests {
             snapshot: snapshot(), metrics: [metric("stepCount"), metric("heartRate")],
             progress: [metric("stepCount"): .undated, metric("heartRate"): .dated(now.addingTimeInterval(-3600))],
             now: now)
-        #expect(mixed == .confirm(spanText: "部分指标无法确定上次同步时间，本次增量可能较多。"))
+        #expect(mixed == .confirm(spanText: "部分指标无法确定上次导出时间，本次增量可能较多。"))
         let allLegacy = ExportModel.exportPlan(snapshot: snapshot(), metrics: [metric("stepCount")],
                                                progress: [metric("stepCount"): .undated], now: now)
         guard case .confirm(let text) = allLegacy else {
             Issue.record("旧版进度应弹确认，实际 \(allLegacy)")
             return
         }
-        #expect(text == "所选指标无法确定上次同步时间，本次增量可能较多。")
+        #expect(text == "所选指标无法确定上次导出时间，本次增量可能较多。")
         #expect(!text.contains("尚未同步") && !text.contains("全部历史"))
     }
 
@@ -597,7 +597,7 @@ struct LargeExportProgressTests {
 
         h.model.startExport()
         let text = h.model.confirm?.spanText ?? ""
-        #expect(text.contains("无法确定上次同步时间"))
+        #expect(text.contains("无法确定上次导出时间"))
         #expect(!text.contains("尚未同步") && !text.contains("全部历史"))
         try await waitUntil { h.model.confirm?.estimatedCount != nil }
         let estimate = h.fake.calls.first { $0.anchored }
@@ -690,7 +690,7 @@ struct LargeExportProgressTests {
         h.fake.setReply { _ in .failure(HKError(.errorAuthorizationNotDetermined)) }
         h.model.startExport()
         try await h.finished()
-        #expect(h.model.errorMessage == "所选指标都无法读取（可能未授权），没有生成文件，也没有更新同步进度。")
+        #expect(h.model.errorMessage == "所选指标都无法读取（可能未授权），没有生成文件，也没有更新导出进度。")
         #expect(h.model.statusMessage == nil, "不能还显示上一次的成功")
         #expect(!h.model.showPreview)
         #expect(h.model.exportFileURL == firstFile)

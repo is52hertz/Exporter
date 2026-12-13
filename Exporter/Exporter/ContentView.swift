@@ -226,10 +226,16 @@ struct ContentView: View {
             Task { await model.reopenRecoverableExport() }
         } label: {
             VStack(alignment: .leading, spacing: 2) {
-                Label("上次未发送成功的文件", systemImage: "doc.badge.clock")
+                // 未确认送达可能已被接收端收到，不能说成「失败」，免得用户回来误以为没发出而重发。
+                switch kept.outcome {
+                case .failure:
+                    Label("上次发送失败的文件", systemImage: "doc.badge.clock")
+                case .deliveryUnconfirmed:
+                    Label("上次未确认送达的文件", systemImage: "doc.badge.clock")
+                }
                 Group {
                     if let host = kept.destinationHost {
-                        Text("\(kept.sampleCount) 条样本 · 原发送目标 \(host)")
+                        Text("\(kept.sampleCount) 条样本 · 原发送地址 \(host)")
                     } else {
                         Text("\(kept.sampleCount) 条样本")
                     }

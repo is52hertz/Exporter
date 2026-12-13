@@ -86,7 +86,7 @@ nonisolated enum SenderError: LocalizedError {
         switch code {
         case 401, 403: return "请检查 Authorization 头是否正确。"
         case 404: return "请检查主地址的路径是否正确。"
-        case 413: return "数据量超过接收端限制，可缩短日期段或减少指标后重试。"
+        case 413: return "数据量超过接收端限制，可缩短时间段或减少指标后重试。"
         case 429: return "接收端请求过于频繁，请稍后重试。"
         case 300...399: return "接收端要求重定向，为保护数据未跟随，请填写最终地址。"
         case 500...599: return "接收端出错，请稍后重试或检查接收端日志。"
