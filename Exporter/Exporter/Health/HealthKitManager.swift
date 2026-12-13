@@ -183,6 +183,13 @@ final class HealthKitManager {
         guard isHealthDataAvailable else { throw HealthError.unavailable }
         try await healthStore.requestAuthorization(toShare: [], read: Self.standardReadTypes(for: metrics))
         hasRequestedAuthorization = true
+        return await requestPerObjectAuthorizations(for: metrics)
+    }
+
+    /// 只弹逐对象授权面板（用药记录、验光处方）。系统每次都会弹，所以授权已决后也能随时补开。
+    /// 返回没能弹出（或请求出错）的面板名称。
+    func requestPerObjectAuthorizations(for metrics: [HealthMetric]) async -> [String] {
+        guard isHealthDataAvailable else { return [] }
         var missed: [String] = []
         for type in Self.perObjectAuthTargets(for: metrics) {
             // 上一个系统面板回调时往往还在收起；此时立刻请求，系统会拒绝在它上面再弹新面板，

@@ -155,6 +155,18 @@ final class ExportModel {
         await reprobeKnownCategories()
     }
 
+    /// 授权已决后补开用药记录、验光处方面板（标准健康数据面板系统不会再弹）。
+    func requestPerObjectAuthorizationAgain() async {
+        errorMessage = nil
+        let missed = await health.requestPerObjectAuthorizations(for: HealthMetric.registered)
+        if missed.isEmpty {
+            statusMessage = "用药记录和验光处方的授权已更新。"
+        } else {
+            errorMessage = "「\(missed.joined(separator: "」「"))」授权面板没有弹出，请稍后再试。"
+        }
+        await reprobeKnownCategories()
+    }
+
     /// 逐对象授权面板没弹出时的提示。internal：供单测断言文案。
     nonisolated static func missedPanelsMessage(_ names: [String]) -> String {
         "健康数据授权已完成，但「\(names.joined(separator: "」「"))」授权面板没有弹出。可以稍后在「健康」App → 共享 → App → Exporter 中调整。"
