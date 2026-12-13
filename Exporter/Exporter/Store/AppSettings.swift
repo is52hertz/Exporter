@@ -380,6 +380,15 @@ final class AppSettings {
         }
     }
 
+    /// 手动发送没有成功、限时保留以便重新打开的导出文件（只存文件名、摘要和原发送目标主机名）。
+    var recoverableExport: RecoverableExport? {
+        didSet {
+            guard recoverableExport != oldValue else { return }
+            let stored = recoverableExport.flatMap { try? JSONEncoder().encode($0) }
+            defaults.set(stored, forKey: Keys.recoverableExport)
+        }
+    }
+
     /// 后台读取健康数据的状态（上次成功读取 / 暂时读不出），与发送结果分开，不产生发送记录。
     var backgroundReadStatus: BackgroundReadStatus {
         didSet {
@@ -551,6 +560,9 @@ final class AppSettings {
         self.lastSendAttempt = defaults.data(forKey: Keys.lastSendAttempt).flatMap {
             try? JSONDecoder().decode(SendAttempt.self, from: $0)
         }
+        self.recoverableExport = defaults.data(forKey: Keys.recoverableExport).flatMap {
+            try? JSONDecoder().decode(RecoverableExport.self, from: $0)
+        }
         self.backgroundReadStatus = defaults.data(forKey: Keys.backgroundReadStatus).flatMap {
             try? JSONDecoder().decode(BackgroundReadStatus.self, from: $0)
         } ?? .initial
@@ -680,6 +692,7 @@ final class AppSettings {
         static let lastSendReceipt = "settings.lastSendReceipt"
         static let lastSendAttempt = "settings.lastSendAttempt.v1"
         static let backgroundReadStatus = "settings.backgroundReadStatus.v1"
+        static let recoverableExport = "settings.recoverableExport.v1"
         static let authHeader = "settings.authHeader"
         static let backgroundPushEnabled = "settings.backgroundPushEnabled"
         static let backgroundPushNeedsReview = "settings.backgroundPushNeedsReview"

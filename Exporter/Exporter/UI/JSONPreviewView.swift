@@ -39,11 +39,6 @@ struct JSONPreviewView: View {
             }
             .navigationTitle("\(model.sampleCount) 条样本")
             .navigationBarTitleDisplayMode(.inline)
-            .alert("发送提示", isPresented: errorPresented) {
-                Button("好", role: .cancel) {}
-            } message: {
-                Text(model.errorMessage ?? "")
-            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { model.showPreview = false }
@@ -61,6 +56,13 @@ struct JSONPreviewView: View {
                         sendButton
                     }
                 }
+            }
+            // 发送期间内容和工具栏照旧不可操作；提示框放在禁用范围之外，结束后一定能点「好」关闭。
+            .disabled(model.isWorking)
+            .alert("发送提示", isPresented: errorPresented) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(model.errorMessage ?? "")
             }
         }
         .sensoryFeedback(trigger: model.manualSendOutcome?.id) { _, current in
@@ -109,20 +111,45 @@ struct JSONPreviewView: View {
     private var sendFeedback: some View {
         if let outcome = model.manualSendOutcome {
             let feedback = feedback(for: outcome.result)
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: feedback.symbol)
-                    .foregroundStyle(feedback.color)
-                    .accessibilityHidden(true)
-                Text(feedback.message)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(nil)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier(feedback.identifier)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: feedback.symbol)
+                        .foregroundStyle(feedback.color)
+                        .accessibilityHidden(true)
+                    Text(feedback.message)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier(feedback.identifier)
+                }
+                if !Self.isSuccess(outcome.result) {
+                    // 已导出 ≠ 已送达：文件仍在本机，不会自动重发。
+                    Text("文件已保留，可点「分享」存储，或稍后在首页重新打开；也可以按日期段重新导出。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("preview.fileKept")
+                }
             }
             .font(.subheadline)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal)
             .padding(.vertical, 8)
+        } else if model.isPreviewingRecoverableExport, let kept = model.settings.recoverableExport {
+            Group {
+                if let host = kept.destinationHost {
+                    Text("上次未发送成功的文件 · 原发送目标 \(host)")
+                } else {
+                    Text("上次未发送成功的文件")
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .accessibilityIdentifier("preview.recoveredFile")
         }
     }
 
@@ -149,6 +176,11 @@ struct JSONPreviewView: View {
             return Feedback(message: "发送失败", symbol: "xmark.circle.fill", color: .red,
                             identifier: "preview.sendFailure")
         }
+    }
+
+    private static func isSuccess(_ result: ExportModel.ManualSendOutcome.Result) -> Bool {
+        if case .success = result { return true }
+        return false
     }
 
     private func visibleOutcome(id: UUID?) -> ExportModel.ManualSendOutcome? {

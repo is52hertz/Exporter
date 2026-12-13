@@ -29,6 +29,8 @@ final class ExporterAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
         let delivery = BackgroundDelivery(settings: model.settings, health: model.health, environment: .init())
         self.delivery = delivery
         delivery.start()
+        // 清理上次留下的过期导出文件（保留期内的待恢复文件除外）。
+        model.cleanUpExportFiles()
         return true
     }
 

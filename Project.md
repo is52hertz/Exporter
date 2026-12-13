@@ -139,7 +139,7 @@ ExporterTests/ExporterTests.swift   JSONExporter 单测（Swift Testing）
 ### 导出提速 + Schema v2（本轮）
 1. **Schema v2 紧凑格式**（见 §4）：`ExportDocument` 按指标分组 + columns/rows 单行紧凑行 + 来源索引表 + start/durationSec 时间编码；UUID 改为设置开关（默认关）。高频数据下文件体积约缩至 v1 的 1/4。
 2. **自定义序列化器**：`JSONExporter` 弃用 JSONEncoder（`.prettyPrinted` 会把 row 数组每元素炸成一行，Codable 路径也慢），改为直接字符串构建（共享 `ISO8601DateFormatter`、`reserveCapacity`、整数值不带 `.0`）。
-3. **预览不再卡死**：根因是 `JSONPreviewView` 用单个 `Text` 渲染整个多 MB JSON 字符串，SwiftUI 超长 Text 布局在主线程。现改为：后台序列化 → 写临时文件（`tmp/HealthExport-<时间戳>.json`，写前删上一份）→ 截取前 64KB（按行边界）作预览片段；主线程只持有轻量摘要状态（文件 URL、字节数、各指标条数、数据范围），不再常驻 `samples`/`jsonString` 两份大数据。
+3. **预览不再卡死**：根因是 `JSONPreviewView` 用单个 `Text` 渲染整个多 MB JSON 字符串，SwiftUI 超长 Text 布局在主线程。现改为：后台序列化 → 写导出文件（现为 `Application Support/Exports/HealthExport-<时间戳>.json`，见 §6「导出文件目录」；写成后删上一份，待恢复 / 上传中的除外）→ 截取前 64KB（按行边界）作预览片段；主线程只持有轻量摘要状态（文件 URL、字节数、各指标条数、数据范围），不再常驻 `samples`/`jsonString` 两份大数据。
 4. **分享/发送走文件**：`ShareLink(item: fileURL)` 分享 `.json` 文件（替代大字符串分享）；发送 API 时用 `uploadTask(with:fromFile:)` 直接从文件上传（`ExportFileSender.send(fileAt:)`），不把整份文件读进内存；路由、回退与证据判定和内存数据相同（后台推送仍用每页有上限的内存数据）。
 5. **预览 UI**：摘要卡（GroupBox：文件大小/数据范围/各指标条数）+ 截断片段 + 「预览已截断」提示。
 
@@ -156,6 +156,8 @@ ExporterTests/ExporterTests.swift   JSONExporter 单测（Swift Testing）
 
 - **并发隔离**：工程全局默认 MainActor。只把「纯数据 + 查询 + 编码 + 网络」标 `nonisolated`/`Sendable` 移出主线程；UI 状态类（`ExportModel`/`AppSettings`/`HealthKitManager` 的可观察状态）保持 `@MainActor`。`@MainActor` class 隐式 `Sendable`，可在任务组捕获 `self`。`HealthKitManager` 的 `healthStore`/`anchorStore` 用 `nonisolated let`（二者 Sendable/线程安全）以便后台查询方法访问。目标：编译零警告（Swift 5 模式下隔离冲突仅警告）。
 - **anchor 延迟提交**（重要正确性）：读取（包括读后兜底弹确认时已读完的结果）不能立即落盘 anchor；若此时立即落盘 anchor，用户点「取消」后 anchor 已错误前移 → 下次增量漏数据。故 `fetchIncremental` **不落盘 anchor**，把新 anchor 归档为 `Data` 随 `FetchOutcome` 带回；只有用户确认「继续全部」/小跨度直接导出时才 `health.commit(outcome)` 落盘并更新 `lastSyncDate`。「仅最近 N 天」「取消」都不动 anchor/lastSyncDate。增量读取没有任何指标拿到 anchor（如全部未授权被跳过）时不生成文件、不报成功、不更新 lastSyncDate。anchor 以 `Data` 跨任务边界传递，保持 `Sendable` 零警告。
+- **已导出 ≠ 已送达、发送失败可恢复**（11）：手动增量在文件写成时提交进度（离线导出约定不变），首页文案改为「上次导出」。手动发送真的发起过 POST 却没有成功（失败或结果未确认）时，预览提示文件已保留、可分享或按日期段重新导出，**不自动重发**；这份文件记为待恢复（`AppSettings.recoverableExport`，只存文件名、摘要和原发送目标主机名），保留 72 小时（`RecoverableExport.retention`，产品可另定），首页显示「上次未发送成功的文件」，点按只重新打开预览，是否再发由用户点「发送到 API」决定；再发成功即清除标记。只保留最近一份，新导出不删它。
+- **导出文件目录**（11）：`Application Support/Exports`（`ExportFileStore`），不进备份，目录和文件显式 `FileProtectionType.completeUntilFirstUserAuthentication`（锁屏后正在进行的上传仍需读文件，`complete` 会让它中断）。启动时 `cleanUpExportFiles()` 删除过期文件（含 `.partial` 和旧版本留在 tmp 的 `HealthExport-*.json`），跳过当前预览 / 分享的文件、正在上传的文件（`sendingFileURL`）、保留期内的待恢复文件，以及 60 秒内改过的文件（防止与刚开始的写入竞争）。
 - **估算有上限**（08b，取代原「不双查」）：确认弹层的条数只用有上限的查询数出来（`HealthKitManager.estimate`：增量为从当前进度起的 anchored 查询、日期段为同谓词样本查询，每项 limit `estimateLimitPerMetric` = 2000，只计数不转换，受 12 项窗口与取消约束），决定前不再读取全部样本；数到上限的显示「至少 N 条」。「继续全部」才完整读取一次（可取消、接在任务链上）。读后兜底弹出的确认已有完整结果（`pendingOutcome`），「继续全部」直接复用、不重复查询。
 - **「仅最近 N 天」语义**：走 `mode: .range`、`[now-N, now]` 局部读取，不推进 anchor、不更新 lastSyncDate，保持增量语义干净。
 - **授权状态不可知**：HealthKit 不暴露读权限具体状态、对拒绝读取静默返回空且不报错 → 无法区分「未授权」与「确实无数据」。因此探测只能正向确认（读到=有数据/已授权），UI 一律保守措辞。
