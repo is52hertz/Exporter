@@ -3,6 +3,21 @@ import HealthKit
 import Testing
 @testable import Exporter
 
+/// 手动推进的单调时钟：不随真实时间走，测试显式 advance。
+nonisolated final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private let base = ContinuousClock.now
+    private var offset: Duration = .zero
+
+    var now: ContinuousClock.Instant { lock.withLock { base.advanced(by: offset) } }
+
+    func advance(by duration: Duration) {
+        lock.withLock { offset += duration }
+    }
+
+    var read: @Sendable () -> ContinuousClock.Instant { { [self] in now } }
+}
+
 @MainActor
 struct BackgroundPushTests {
     @Test func optInDefaultsOffAndPersists() throws {
@@ -328,12 +343,11 @@ struct BackgroundPushTests {
     @Test func roundDeadlineStartsAtTheEarliestWakeAndCoversTheWholeRound() async throws {
         let fixture = try Fixture()
         fixture.hang = .read
-        let before = ContinuousClock.now
+        let before = fixture.clock.now
         let worker = fixture.notify()
         await fixture.deadlineControl.untilWaiting(1)
         let deadline = try #require(fixture.deadlineControl.requested.first)
-        #expect(deadline >= before.advanced(by: BackgroundPush.roundDeadline))
-        #expect(deadline <= ContinuousClock.now.advanced(by: BackgroundPush.roundDeadline))
+        #expect(deadline == before.advanced(by: BackgroundPush.roundDeadline))
         #expect(BackgroundPush.roundDeadline == .seconds(25))
         fixture.deadlineControl.expire(through: deadline)
         await worker?.value
@@ -350,6 +364,8 @@ struct BackgroundPushTests {
         await fixture.gate.untilWaiting(1)
         await fixture.deadlineControl.untilWaiting(1)
         let firstDeadline = try #require(fixture.deadlineControl.requested.first)
+        // 第二次唤醒晚 5 秒到达：它的期限从自己的到达时刻算。
+        fixture.clock.advance(by: .seconds(5))
         fixture.push.notify { completions[1] += 1 }
 
         // 第一轮到期：只结束第一轮的回调；排队的唤醒开新一轮，期限按它自己的到达时间算。
@@ -384,6 +400,70 @@ struct BackgroundPushTests {
         fixture.gate.open()
         await fixture.untilEvent("late-send")
         #expect(completions == 1)
+        fixture.expectProgress(advanced: false, receipt: nil)
+    }
+
+    /// 期限按观察回调时刻算，不按入队时刻：回调后 10 秒才入队，本轮只剩 15 秒。
+    @Test func roundDeadlineComesFromTheWakeNotTheEnqueue() async throws {
+        let fixture = try Fixture()
+        fixture.hang = .read
+        let receivedAt = fixture.clock.now
+        let deadline = fixture.push.wakeDeadline(receivedAt: receivedAt)
+        fixture.clock.advance(by: .seconds(10))
+        var completions = 0
+        let worker = fixture.push.notify(deadline: deadline) { completions += 1 }
+        await fixture.deadlineControl.untilWaiting(1)
+        #expect(fixture.deadlineControl.requested == [receivedAt.advanced(by: .seconds(25))])
+        #expect(fixture.clock.now.duration(to: deadline) == .seconds(15))
+        fixture.deadlineControl.expire(through: deadline)
+        await worker?.value
+        #expect(completions == 1)
+        fixture.gate.open()
+        await fixture.untilEvent("late-read")
+    }
+
+    /// 期限已过才入队（主线程繁忙）：不开始读取，回调立即结束一次。
+    @Test func wakeEnqueuedAfterItsDeadlineCompletesWithoutWork() async throws {
+        let fixture = try Fixture()
+        let deadline = fixture.push.wakeDeadline()
+        fixture.clock.advance(by: .seconds(26))
+        var completions = 0
+        await fixture.push.notify(deadline: deadline) { completions += 1 }?.value
+        #expect(completions == 1)
+        #expect(fixture.events.isEmpty)
+        fixture.expectProgress(advanced: false, receipt: nil)
+    }
+
+    /// 时钟已过期限但 watchdog 还没运行：主地址失败后不启动备用请求，不写发送记录。
+    @Test func clockPastDeadlineBlocksBackupStartBeforeWatchdogRuns() async throws {
+        let fixture = try Fixture()
+        fixture.useSavedSettings()
+        fixture.duringPrimaryPOST = { [clock = fixture.clock] in clock.advance(by: .seconds(26)) }
+        var completions = 0
+        await fixture.push.notify { completions += 1 }?.value
+        #expect(fixture.postHosts == ["example.test"], "备用地址不能在期限后启动")
+        #expect(completions == 1)
+        #expect(!fixture.events.contains("commit"))
+        #expect(!fixture.events.contains("attempt"))
+        #expect(fixture.settings.lastSendAttempt == nil)
+        fixture.expectProgress(advanced: false, receipt: nil)
+        #expect(fixture.deadlineControl.requested.count == 1, "watchdog 从未被触发")
+    }
+
+    /// 时钟已过期限但 watchdog 还没运行：主地址迟到的成功不提交进度、不写记录、不通知。
+    @Test func clockPastDeadlineBlocksLateSuccessCommitBeforeWatchdogRuns() async throws {
+        let fixture = try Fixture()
+        fixture.useSavedSettings()
+        fixture.duringPrimaryPOST = { [clock = fixture.clock] in clock.advance(by: .seconds(26)) }
+        fixture.primaryPOSTOutcome = .response(HTTPURLResponse(url: URL(string: "https://example.test/health")!,
+                                                                statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        var completions = 0
+        await fixture.push.notify { completions += 1 }?.value
+        #expect(fixture.postHosts == ["example.test"])
+        #expect(completions == 1)
+        #expect(!fixture.events.contains("commit"))
+        #expect(fixture.settings.lastSendAttempt == nil)
+        #expect(fixture.notices.isEmpty)
         fixture.expectProgress(advanced: false, receipt: nil)
     }
 
@@ -604,6 +684,7 @@ struct BackgroundPushTests {
         let gate = Gate()
         /// 整轮期限由测试手动触发，不依赖墙钟（测试并行时主线程可能很忙）。
         let deadlineControl = ManualDeadline()
+        let clock = TestClock()
         var deadline: Duration = BackgroundPush.roundDeadline
         var pageSize = HealthKitManager.backgroundPageSize
         private var usesSavedSettings = false
@@ -796,6 +877,7 @@ struct BackgroundPushTests {
             batchingDelay: .zero,
             deadline: deadline,
             waitForDeadline: { [deadlineControl] instant in try await deadlineControl.wait(until: instant) },
+            now: clock.read,
             pageSize: pageSize)
 
         @discardableResult

@@ -127,12 +127,17 @@ final class HealthKitManager {
         !isPerObjectAuthorized(metric) && metric.sampleType != nil
     }
 
-    func observe(_ metric: HealthMetric, update: @escaping @MainActor @Sendable (HKObserverQuery, @escaping () -> Void) -> Void) -> HKObserverQuery? {
+    /// update 收到回调时刻（单调时钟，在 HealthKit 回调线程上记下，不含切到主线程的耗时），
+    /// 后台推送的整轮期限从这一刻算起。
+    func observe(_ metric: HealthMetric,
+                 update: @escaping @MainActor @Sendable (HKObserverQuery, ContinuousClock.Instant, @escaping () -> Void) -> Void)
+        -> HKObserverQuery? {
         guard let type = metric.sampleType else { return nil }
         let query = HKObserverQuery(sampleType: type, predicate: nil) { query, completion, _ in
+            let receivedAt = ContinuousClock.now
             // 观察出错也按一次唤醒处理：由接下来的读取结果决定是否显示「暂时无法读取」，
             // 而不是静默结束；读不出时进度保留，解锁或下次唤醒重试。
-            Task { @MainActor in update(query, completion) }
+            Task { @MainActor in update(query, receivedAt, completion) }
         }
         healthStore.execute(query)
         return query

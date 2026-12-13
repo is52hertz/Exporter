@@ -90,10 +90,18 @@ nonisolated enum SenderError: LocalizedError {
 }
 
 /// Serializes revocation with the synchronous start of any POST using this configuration.
+/// With a deadline, the permission also lapses once the monotonic clock reaches it, even if
+/// nothing has called invalidate() yet (a late watchdog must not let a request start).
 nonisolated final class POSTStartAuthorization: Sendable {
     private let valid = OSAllocatedUnfairLock(initialState: true)
+    private let deadline: ContinuousClock.Instant?
+    private let now: @Sendable () -> ContinuousClock.Instant
 
-    init() {}
+    init(deadline: ContinuousClock.Instant? = nil,
+         now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }) {
+        self.deadline = deadline
+        self.now = now
+    }
 
     func invalidate() {
         valid.withLock { $0 = false }
@@ -102,6 +110,7 @@ nonisolated final class POSTStartAuthorization: Sendable {
     func withValidPermission<T: Sendable>(_ action: @Sendable () -> T) -> T? {
         valid.withLock { valid in
             guard valid else { return nil }
+            if let deadline, now() >= deadline { return nil }
             return action()
         }
     }

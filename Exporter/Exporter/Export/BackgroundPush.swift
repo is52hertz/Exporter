@@ -17,8 +17,9 @@ final class BackgroundPush {
         case notConfirmed
     }
 
-    /// 整轮期限：从这批里最早的一次唤醒算起（含约 2 秒合并等待），覆盖读取、编码、发送和安排通知。
-    /// 后台唤醒通常只有约 30 秒可用；留出余量后在 25 秒时收尾，每个系统回调恰好结束一次。
+    /// 整轮期限：从收到观察回调的那一刻（单调时钟）算起，覆盖冷启动等待钥匙串、排队、约 2 秒合并等待、
+    /// 读取、编码、发送和安排通知。后台唤醒通常只有约 30 秒可用；留出余量后在 25 秒时收尾，
+    /// 每个系统回调恰好结束一次。
     nonisolated static let roundDeadline: Duration = .seconds(25)
 
     private let configuration: () -> Configuration?
@@ -34,6 +35,8 @@ final class BackgroundPush {
     private let batchingDelay: Duration
     private let deadline: Duration
     private let waitForDeadline: (ContinuousClock.Instant) async throws -> Void
+    /// 单调时钟。期限判断（入轮、POST 启动许可、提交前复核）都看它，不只看标志。
+    private let now: @Sendable () -> ContinuousClock.Instant
     private let pageSize: Int
     private let logger = Logger(subsystem: "cn.Teethe.HealthExporter", category: "BackgroundPush")
     private var pending: [Wake] = []
@@ -53,6 +56,7 @@ final class BackgroundPush {
          batchingDelay: Duration = .seconds(2),
          deadline: Duration = BackgroundPush.roundDeadline,
          waitForDeadline: ((ContinuousClock.Instant) async throws -> Void)? = nil,
+         now: (@Sendable () -> ContinuousClock.Instant)? = nil,
          pageSize: Int = HealthKitManager.backgroundPageSize) {
         self.configuration = configuration
         self.fetchPage = fetchPage
@@ -72,18 +76,58 @@ final class BackgroundPush {
         self.batchingDelay = batchingDelay
         self.deadline = deadline
         self.waitForDeadline = waitForDeadline ?? { try await Task.sleep(until: $0, clock: .continuous) }
+        self.now = now ?? { ContinuousClock.now }
         self.pageSize = pageSize
     }
 
+    /// 一次唤醒的绝对期限。receivedAt 是收到观察回调时记下的单调时钟时刻；没有时按现在算。
+    func wakeDeadline(receivedAt: ContinuousClock.Instant? = nil) -> ContinuousClock.Instant {
+        (receivedAt ?? now()).advanced(by: deadline)
+    }
+
     /// 每次系统唤醒（或解锁后的重试）交一个结束回调。回调恰好调用一次：
-    /// 本轮完成、整轮期限到或推送被撤销时，以先到者为准。
+    /// 本轮完成、整轮期限到或推送被撤销时，以先到者为准。deadline 为 nil 时从现在起算。
     @discardableResult
-    func notify(completion: @escaping () -> Void) -> Task<Void, Never>? {
-        guard configuration() != nil else {
-            completion()
+    func notify(deadline: ContinuousClock.Instant? = nil, completion: @escaping () -> Void) -> Task<Void, Never>? {
+        enqueue(Wake(deadline: deadline ?? wakeDeadline(), completion: completion))
+    }
+
+    /// 唤醒要先等前置条件（冷启动时钥匙串仍在读取）再入队。期限仍从唤醒时算，等待也计入：
+    /// 到期就结束回调，不等共享的读取；读取晚于期限完成时不再入队、不发请求。
+    func notify(deadline: ContinuousClock.Instant,
+                after prerequisite: @escaping @MainActor () async -> Bool,
+                completion: @escaping () -> Void) {
+        let wake = Wake(deadline: deadline, completion: completion)
+        guard now() < deadline else {
+            wake.complete()
+            return
+        }
+        let watchdog = Task { [waitForDeadline] in
+            do {
+                try await waitForDeadline(deadline)
+            } catch {
+                return
+            }
+            wake.complete()
+        }
+        Task { [weak self] in
+            let ready = await prerequisite()
+            watchdog.cancel()
+            guard let self, ready, !wake.isCompleted else {
+                wake.complete()
+                return
+            }
+            self.enqueue(wake)
+        }
+    }
+
+    @discardableResult
+    private func enqueue(_ wake: Wake) -> Task<Void, Never>? {
+        guard !wake.isCompleted, now() < wake.deadline, configuration() != nil else {
+            wake.complete()
             return nil
         }
-        pending.append(Wake(deadline: .now.advanced(by: deadline), completion: completion))
+        pending.append(wake)
         if worker == nil {
             worker = Task { await drain() }
         }
@@ -121,20 +165,29 @@ final class BackgroundPush {
             // A new opt-in may enqueue notifications while a cancelled fetch is unwinding.
             if !pending.isEmpty { worker = Task { await drain() } }
         }
-        while let first = pending.first, !Task.isCancelled {
-            // 期限从这批最早的唤醒算起；排在上一轮后面的唤醒剩余时间更少，合并等待也不超过期限。
-            let roundDeadline = first.deadline
-            do {
-                try await Task.sleep(until: min(ContinuousClock.now.advanced(by: batchingDelay), roundDeadline),
-                                     clock: .continuous)
-            } catch {
-                return
+        while !pending.isEmpty, !Task.isCancelled {
+            // 期限取这批里最早的唤醒期限；排在上一轮后面的唤醒剩余时间更少，合并等待也不超过期限。
+            let roundDeadline = pending.map(\.deadline).min()!
+            let remaining = now().duration(to: roundDeadline)
+            if remaining > .zero {
+                do {
+                    try await Task.sleep(for: min(batchingDelay, remaining))
+                } catch {
+                    return
+                }
             }
             let batch = pending
             pending.removeAll()
-            let round = Round()
+            let roundDeadlineNow = batch.map(\.deadline).min()!
+            // 期限已过（排队或主线程繁忙）就不再开始这一轮，直接结束回调。
+            guard now() < roundDeadlineNow else {
+                logger.notice("Background push wake reached its deadline before its round could start.")
+                batch.forEach { $0.complete() }
+                continue
+            }
+            let round = Round(deadline: roundDeadlineNow, now: now)
             currentRound = round
-            await round.run(until: roundDeadline, waitingWith: waitForDeadline) { [weak self] round in
+            await round.run(waitingWith: waitForDeadline) { [weak self] round in
                 await self?.push(round)
             }
             if currentRound === round { currentRound = nil }
@@ -244,6 +297,8 @@ private final class Wake {
         self.completion = completion
     }
 
+    var isCompleted: Bool { completion == nil }
+
     func complete() {
         let completion = self.completion
         self.completion = nil
@@ -256,16 +311,27 @@ private final class Wake {
 /// 收尾不等待在途工作退出（读取、编码、网络或通知可能卡住）。
 @MainActor
 private final class Round {
-    let startAuthorization = POSTStartAuthorization()
-    private(set) var isLive = true
+    let deadline: ContinuousClock.Instant
+    let startAuthorization: POSTStartAuthorization
+    private let now: @Sendable () -> ContinuousClock.Instant
+    private var running = true
     private(set) var expired = false
     private var task: Task<Void, Never>?
     private var watchdog: Task<Void, Never>?
     private var onEnd: (() -> Void)?
 
-    func run(until deadline: ContinuousClock.Instant,
-             waitingWith wait: @escaping (ContinuousClock.Instant) async throws -> Void,
+    init(deadline: ContinuousClock.Instant, now: @escaping @Sendable () -> ContinuousClock.Instant) {
+        self.deadline = deadline
+        self.now = now
+        startAuthorization = POSTStartAuthorization(deadline: deadline, now: now)
+    }
+
+    /// 未收尾且时钟未到期限。看时钟而不只看标志：watchdog 晚于期限才运行时也挡住迟到的工作。
+    var isLive: Bool { running && now() < deadline }
+
+    func run(waitingWith wait: @escaping (ContinuousClock.Instant) async throws -> Void,
              _ body: @escaping (Round) async -> Void) async {
+        let deadline = self.deadline
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             onEnd = { continuation.resume() }
             task = Task {
@@ -278,15 +344,15 @@ private final class Round {
                 } catch {
                     return
                 }
-                self.expired = self.isLive
+                self.expired = self.running
                 self.end()
             }
         }
     }
 
     func end() {
-        guard isLive else { return }
-        isLive = false
+        guard running else { return }
+        running = false
         startAuthorization.invalidate()
         task?.cancel()
         watchdog?.cancel()

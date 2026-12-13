@@ -1,0 +1,227 @@
+//
+//  BackgroundDeliveryTests.swift
+//  ExporterTests
+//
+//  观察唤醒到推送的整条路径（Sol 632）：期限从观察回调算起并覆盖冷启动钥匙串等待；
+//  解锁 / 激活补读与钥匙串恢复、后台登记的合并与复核。HealthKit、网络、时钟和期限都注入。
+//
+
+import Foundation
+import HealthKit
+import Security
+import Testing
+@testable import Exporter
+
+@MainActor
+final class DeliveryHarness {
+    typealias WakeHandler = BackgroundDelivery.Environment.WakeHandler
+
+    static let draft = AppSettings.EndpointDraft(endpoint: "https://receiver.example.test/hook", backupEndpoint: "",
+                                                 authorizationHeader: "Bearer harness")
+
+    let suite = "BackgroundDeliveryTests.\(UUID().uuidString)"
+    let defaults: UserDefaults
+    let store = InMemoryEndpointRecordStore()
+    let clock = TestClock()
+    let deadlineControl = BackgroundPushTests.ManualDeadline()
+    private(set) var settings: AppSettings!
+    private(set) var delivery: BackgroundDelivery!
+    private(set) var background: AnchorStore!
+
+    private(set) var fetches = 0
+    private(set) var sends = 0
+    var fetchError: (any Error)?
+    var failedMetrics: [HealthMetric] = []
+    /// 非 nil 时 fetch 先等这个闸门。
+    var fetchGate: BackgroundPushTests.Gate?
+    private(set) var registrationCalls: [String] = []
+    /// 登记回调：可抛错或挂起。
+    var registration: ((Bool, HealthMetric) async throws -> Void)?
+    private(set) var wakeHandlers: [HealthMetric: WakeHandler] = [:]
+    private(set) var tokens: [HealthMetric: NSObject] = [:]
+
+    private init() throws {
+        defaults = try #require(UserDefaults(suiteName: suite))
+    }
+
+    /// 已保存地址并开启推送；loadGate 非 nil 时新的 AppSettings 冷启动读取钥匙串会卡在闸门上。
+    static func make(metrics: [String] = ["stepCount"], loadGate: DispatchSemaphore? = nil,
+                     readFailure: OSStatus? = nil) async throws -> DeliveryHarness {
+        let harness = try DeliveryHarness()
+        harness.defaults.set(metrics, forKey: "settings.selectedMetrics")
+        let saved = AppSettings(defaults: harness.defaults, endpointStore: harness.store)
+        #expect(await saved.applyEndpointDraft(draft))
+        saved.setBackgroundPushEnabled(true, with: draft)
+        if let loadGate {
+            harness.store.synchronousAccess = false
+            harness.store.readGate = loadGate
+        }
+        harness.store.readFailure = readFailure
+        harness.settings = AppSettings(defaults: harness.defaults, endpointStore: harness.store)
+        harness.background = AnchorStore(defaults: harness.defaults, keyPrefix: "backgroundAnchor")
+        let health = HealthKitManager(anchorStore: AnchorStore(defaults: harness.defaults),
+                                      backgroundAnchorStore: harness.background)
+        harness.delivery = BackgroundDelivery(settings: harness.settings, health: health,
+                                              environment: harness.environment())
+        return harness
+    }
+
+    func cleanUp() {
+        defaults.removePersistentDomain(forName: suite)
+    }
+
+    private func environment() -> BackgroundDelivery.Environment {
+        var env = BackgroundDelivery.Environment()
+        env.fetchPage = { [unowned self] metrics, _ in
+            fetches += 1
+            if let fetchGate { await fetchGate.wait() }
+            if let fetchError { throw fetchError }
+            let read = metrics.filter { !failedMetrics.contains($0) }
+            let now = Date(timeIntervalSince1970: 1_700_000_000)
+            let samples = read.map {
+                HealthSample(type: $0.rawValue, category: $0.category.rawValue, value: 1, stringValue: nil,
+                             unit: "count", start: now, end: now, source: "Test", uuid: "s-\($0.rawValue)")
+            }
+            let anchors = try read.map {
+                HealthKitManager.FetchOutcome.PendingAnchor(
+                    metric: $0, anchorData: try #require(AnchorStore.archive(HKQueryAnchor(fromValue: 9))))
+            }
+            return .init(outcome: .init(samples: samples, pendingAnchors: anchors, isIncremental: true, skippedMetrics: []),
+                         readMetrics: read, failedMetrics: failedMetrics, partialMetric: nil)
+        }
+        env.sender = { [unowned self] _, startAuthorization in
+            HarnessSender { _ in
+                guard startAuthorization.withValidPermission({ true }) != nil else { throw CancellationError() }
+                self.sends += 1
+                return SendReceipt(destination: .primary, host: "receiver.example.test")
+            }
+        }
+        env.now = clock.read
+        env.waitForDeadline = { [deadlineControl] instant in try await deadlineControl.wait(until: instant) }
+        env.batchingDelay = .zero
+        env.observe = { [unowned self] metric, handler in
+            let token = NSObject()
+            wakeHandlers[metric] = handler
+            tokens[metric] = token
+            return token
+        }
+        env.stopObserving = { [unowned self] token in
+            for (metric, current) in tokens where current === token {
+                tokens[metric] = nil
+                wakeHandlers[metric] = nil
+            }
+        }
+        env.setBackgroundDelivery = { [unowned self] enabled, metric in
+            registrationCalls.append("\(enabled ? "on" : "off"):\(metric.rawValue)")
+            try await registration?(enabled, metric)
+        }
+        return env
+    }
+
+    func waitUntil(_ condition: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        for _ in 0..<1000 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        Issue.record("条件在 10 秒内未满足", sourceLocation: sourceLocation)
+    }
+
+    /// 让已排队的主线程工作跑完（读取完成后的复核、入队等）。
+    func settle() async throws {
+        for _ in 0..<5 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(200))
+        for _ in 0..<5 { await Task.yield() }
+    }
+}
+
+private nonisolated struct HarnessSender: ExportSender {
+    let operation: @MainActor @Sendable (Data) async throws -> SendReceipt
+
+    func send(_ data: Data) async throws -> SendReceipt {
+        try await operation(data)
+    }
+}
+
+@MainActor
+@Suite(.timeLimit(.minutes(2)))
+struct BackgroundDeliveryTests {
+    // MARK: 期限从观察回调算起（Sol 632 · 1）
+
+    /// 冷启动读取钥匙串卡住：期限到就结束回调一次，不等读取；之后读取完成也不读健康数据、不发请求。
+    @Test func hungColdStartLoadCompletesOnceAtTheWakeDeadline() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let h = try await DeliveryHarness.make(loadGate: gate)
+        defer { h.cleanUp() }
+        #expect(h.settings.endpointRecordStatus == .loading)
+
+        var completions = 0
+        let receivedAt = h.clock.now
+        h.delivery.handleWake(receivedAt: receivedAt, isCurrent: { true }) { completions += 1 }
+        await h.deadlineControl.untilWaiting(1)
+        #expect(h.deadlineControl.requested == [receivedAt.advanced(by: .seconds(25))])
+        #expect(completions == 0)
+
+        h.clock.advance(by: .seconds(25))
+        h.deadlineControl.expire(through: receivedAt.advanced(by: .seconds(25)))
+        try await h.waitUntil { completions == 1 }
+
+        h.store.readGate = nil
+        gate.signal()
+        try await h.waitUntil { h.settings.endpointRecordStatus == .available }
+        try await h.settle()
+        #expect(completions == 1)
+        #expect(h.fetches == 0)
+        #expect(h.sends == 0)
+    }
+
+    /// 读取钥匙串用了 8 秒：本轮期限仍是回调时刻 + 25 秒，只剩 17 秒。
+    @Test func slowColdStartLoadLeavesOnlyTheRestOfTheWakeBudget() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let h = try await DeliveryHarness.make(loadGate: gate)
+        defer { h.cleanUp() }
+        let fetchGate = BackgroundPushTests.Gate()
+        h.fetchGate = fetchGate
+        // 冷启动时观察已建立（配置仍待钥匙串读完）；读完后唤醒按最新配置入队。
+        h.delivery.start()
+
+        var completions = 0
+        let receivedAt = h.clock.now
+        h.delivery.handleWake(receivedAt: receivedAt, isCurrent: { true }) { completions += 1 }
+        await h.deadlineControl.untilWaiting(1)
+        h.clock.advance(by: .seconds(8))
+        h.store.readGate = nil
+        gate.signal()
+
+        await fetchGate.untilWaiting(1)
+        await h.deadlineControl.untilWaiting(1)
+        let roundDeadline = try #require(h.deadlineControl.requested.last)
+        #expect(roundDeadline == receivedAt.advanced(by: .seconds(25)))
+        #expect(h.clock.now.duration(to: roundDeadline) == .seconds(17))
+
+        fetchGate.open()
+        try await h.waitUntil { completions == 1 }
+        #expect(h.sends == 1)
+    }
+
+    /// 观察回调经注入的观察入口进来时带着回调时刻。
+    @Test func observerCallbackTimeIsTheRoundDeadlineBase() async throws {
+        let h = try await DeliveryHarness.make()
+        defer { h.cleanUp() }
+        h.delivery.start()
+        let metric = try #require(HealthMetric(rawValue: "stepCount"))
+        let handler = try #require(h.wakeHandlers[metric])
+        let token = try #require(h.tokens[metric])
+        let fetchGate = BackgroundPushTests.Gate()
+        h.fetchGate = fetchGate
+
+        let receivedAt = h.clock.now
+        h.clock.advance(by: .seconds(3))
+        var completions = 0
+        handler(token, receivedAt) { completions += 1 }
+        await fetchGate.untilWaiting(1)
+        await h.deadlineControl.untilWaiting(1)
+        #expect(h.deadlineControl.requested.last == receivedAt.advanced(by: .seconds(25)))
+        fetchGate.open()
+        try await h.waitUntil { completions == 1 }
+    }
+}

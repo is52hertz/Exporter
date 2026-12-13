@@ -4,13 +4,30 @@ import UIKit
 
 @MainActor
 final class BackgroundDelivery {
+    /// 可替换的外部依赖（测试注入）；为 nil 的项用 HealthKit / 网络的线上实现。
+    struct Environment {
+        typealias WakeHandler = @MainActor @Sendable (AnyObject, ContinuousClock.Instant, @escaping () -> Void) -> Void
+
+        var fetchPage: (([HealthMetric], Int) async throws -> HealthKitManager.BackgroundPage)?
+        var sender: ((BackgroundPush.Configuration, POSTStartAuthorization) -> any ExportSender)?
+        var now: (@Sendable () -> ContinuousClock.Instant)?
+        var waitForDeadline: ((ContinuousClock.Instant) async throws -> Void)?
+        var batchingDelay: Duration = .seconds(2)
+        var observe: ((HealthMetric, @escaping WakeHandler) -> AnyObject?)?
+        var stopObserving: ((AnyObject) -> Void)?
+        var setBackgroundDelivery: ((Bool, HealthMetric) async throws -> Void)?
+
+        nonisolated init() {}
+    }
+
     private let settings: AppSettings
     private let health: HealthKitManager
+    private let environment: Environment
     private let notifications: BackgroundSendNotifications
     private let defaults = UserDefaults.standard
     private let registrationKey = "backgroundDelivery.metrics"
     private let logger = Logger(subsystem: "cn.Teethe.HealthExporter", category: "BackgroundDelivery")
-    private var observers: [HealthMetric: HKObserverQuery] = [:]
+    private var observers: [HealthMetric: AnyObject] = [:]
     private var configuration: BackgroundPush.Configuration?
     private var configurationNeedsRefresh = false
     private var registrations = Set<HealthMetric>()
@@ -25,10 +42,12 @@ final class BackgroundDelivery {
             guard let self, !self.configurationNeedsRefresh else { return nil }
             return self.configuration
         },
-        fetchPage: { [health] metrics, limit in
+        fetchPage: environment.fetchPage ?? { [health] metrics, limit in
             try await health.fetchBackgroundPage(metrics: metrics, limit: limit)
         },
-        sender: { config, startAuthorization in BackgroundDelivery.makeSender(config, startAuthorization: startAuthorization) },
+        sender: environment.sender ?? { config, startAuthorization in
+            BackgroundDelivery.makeSender(config, startAuthorization: startAuthorization)
+        },
         commit: { [health, settings] outcome, receipt in
             health.commit(outcome, background: true)
             settings.lastSendReceipt = receipt
@@ -37,7 +56,10 @@ final class BackgroundDelivery {
         recordRead: { [settings] unreadable, date in settings.backgroundReadStatus.recordRead(unreadable, at: date) },
         report: { [notifications] result in await notifications.report(result) },
         device: .init(model: UIDevice.current.model,
-                      os: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"))
+                      os: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"),
+        batchingDelay: environment.batchingDelay,
+        waitForDeadline: environment.waitForDeadline,
+        now: environment.now)
 
     /// 后台推送与手动发送共用 HTTPSender 的地址校验、备用地址逻辑及重定向限制。
     /// 后台使用全进程共用的 HTTPSender.backgroundSession。
@@ -48,9 +70,10 @@ final class BackgroundDelivery {
                    startAuthorization: startAuthorization)
     }
 
-    init(settings: AppSettings, health: HealthKitManager) {
+    init(settings: AppSettings, health: HealthKitManager, environment: Environment = .init()) {
         self.settings = settings
         self.health = health
+        self.environment = environment
         self.notifications = BackgroundSendNotifications(settings: settings)
         registrations = Set((defaults.stringArray(forKey: registrationKey) ?? []).compactMap(HealthMetric.init(rawValue:)))
         // 钥匙串记录读不出时，不依赖观察回调或用户操作，在保护数据可用或应用激活时独立重试。
@@ -123,11 +146,15 @@ final class BackgroundDelivery {
         return metrics.isEmpty ? nil : metrics
     }
 
-    /// 处理一次观察唤醒。isCurrent 判断该观察是否仍有效。
+    /// 处理一次观察唤醒。isCurrent 判断该观察是否仍有效。receivedAt 是收到观察回调的单调时钟时刻，
+    /// 整轮期限从这里算起，冷启动等待、排队和工作都计入。
     /// - 记录可用：交给推送队列，按当前配置发送；
     /// - 冷启动时仍在后台读取：等读完，再按当时的开关、待复核状态和地址决定（期间关闭推送则不发送）；
+    ///   期限先到就结束回调，不等读取；读取晚于期限完成时不再入队；
     /// - 读不出或旧配置损坏：立即结束本次回调，不读取健康数据、不发送，只在后台重试读取。
-    func handleWake(isCurrent: @escaping @MainActor () -> Bool, completion: @escaping () -> Void) {
+    func handleWake(receivedAt: ContinuousClock.Instant? = nil,
+                    isCurrent: @escaping @MainActor () -> Bool, completion: @escaping () -> Void) {
+        let deadline = push.wakeDeadline(receivedAt: receivedAt)
         refreshSettingsIfNeeded()
         guard isCurrent() else {
             completion()
@@ -135,20 +162,13 @@ final class BackgroundDelivery {
         }
         switch settings.endpointRecordStatus {
         case .available:
-            push.notify(completion: completion)
+            push.notify(deadline: deadline, completion: completion)
         case .loading:
-            Task { [weak self] in
-                guard let self, await self.settings.reloadEndpointRecordIfNeeded() else {
-                    completion()
-                    return
-                }
+            push.notify(deadline: deadline, after: { [weak self] in
+                guard let self, await self.settings.reloadEndpointRecordIfNeeded() else { return false }
                 self.refreshSettingsIfNeeded()
-                guard isCurrent() else {
-                    completion()
-                    return
-                }
-                self.push.notify(completion: completion)
-            }
+                return isCurrent()
+            }, completion: completion)
         case .unavailable, .legacyCorrupt:
             retryEndpointRecordIfNeeded()
             completion()
@@ -173,17 +193,18 @@ final class BackgroundDelivery {
         configurationNeedsRefresh = false
         let desired = Set(scope ?? [])
         for metric in Set(observers.keys).subtracting(desired) {
-            if let query = observers.removeValue(forKey: metric) { health.stopObserving(query) }
+            if let query = observers.removeValue(forKey: metric) { stopObserving(query) }
         }
         for metric in desired where observers[metric] == nil {
-            observers[metric] = health.observe(metric) { [weak self] query, completion in
+            observers[metric] = observe(metric) { [weak self] query, receivedAt, completion in
                 // A wake can already be queued ahead of the deferred settings refresh. Evaluate
                 // it with the saved replacement, not the revoked snapshot.
                 guard let self else {
                     completion()
                     return
                 }
-                self.handleWake(isCurrent: { [weak self] in self?.observers[metric] === query }, completion: completion)
+                self.handleWake(receivedAt: receivedAt,
+                                isCurrent: { [weak self] in self?.observers[metric] === query }, completion: completion)
             }
         }
 
@@ -197,6 +218,21 @@ final class BackgroundDelivery {
         if configurationNeedsRefresh { applySettings() }
     }
 
+    private func observe(_ metric: HealthMetric, _ handler: @escaping Environment.WakeHandler) -> AnyObject? {
+        if let observe = environment.observe { return observe(metric, handler) }
+        return health.observe(metric) { query, receivedAt, completion in handler(query, receivedAt, completion) }
+    }
+
+    private func stopObserving(_ query: AnyObject) {
+        if let stop = environment.stopObserving { return stop(query) }
+        if let query = query as? HKObserverQuery { health.stopObserving(query) }
+    }
+
+    private func setBackgroundDelivery(_ enabled: Bool, for metric: HealthMetric) async throws {
+        if let set = environment.setBackgroundDelivery { return try await set(enabled, metric) }
+        try await health.setBackgroundDelivery(enabled, for: metric)
+    }
+
     private func reconcileRegistrations() async {
         defer { registrationWorker = nil }
         while registrationsChanged {
@@ -206,7 +242,7 @@ final class BackgroundDelivery {
                 if registrationsChanged || configurationNeedsRefresh { break }
                 enabledThisLaunch.remove(metric)
                 do {
-                    try await health.setBackgroundDelivery(false, for: metric)
+                    try await setBackgroundDelivery(false, for: metric)
                     registrations.remove(metric)
                     persistRegistrations()
                 } catch {
@@ -218,7 +254,7 @@ final class BackgroundDelivery {
                 registrations.insert(metric)
                 persistRegistrations()
                 do {
-                    try await health.setBackgroundDelivery(true, for: metric)
+                    try await setBackgroundDelivery(true, for: metric)
                     enabledThisLaunch.insert(metric)
                 } catch {
                     logger.debug("HealthKit background delivery registration was unavailable for a sample type.")
