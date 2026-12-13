@@ -282,16 +282,20 @@ final class AppSettings {
         let selection = Self.loadSelectedMetrics(from: defaults)
         var pushEnabled = defaults.bool(forKey: Keys.backgroundPushEnabled)
         var needsReview = defaults.bool(forKey: Keys.backgroundPushNeedsReview)
+        if selection.needsWriteBack && selection.scopeUnconfirmed && pushEnabled {
+            // 无法确认推送原来的范围：先暂停，等用户复核选择后在设置里重新开启。
+            // 先落盘「需复核」：写回选择后若进程被杀，重启时看到的「已确认」选择也不会恢复推送。
+            needsReview = true
+            defaults.set(true, forKey: Keys.backgroundPushNeedsReview)
+        }
+        if needsReview && pushEnabled {
+            // 需复核期间一律不推送，与推送开关的存储值无关（覆盖上次写入中断的状态）。
+            pushEnabled = false
+            defaults.set(false, forKey: Keys.backgroundPushEnabled)
+        }
         if selection.needsWriteBack {
-            // 把默认 / 可读部分写成显式选择，之后重启不再走这里。
+            // 最后才把默认 / 可读部分写成显式选择，之后重启不再走这里。
             defaults.set(selection.metrics.map(\.rawValue), forKey: Keys.selectedMetrics)
-            if selection.scopeUnconfirmed && pushEnabled {
-                // 无法确认推送原来的范围：先暂停，等用户复核选择后在设置里重新开启。
-                pushEnabled = false
-                needsReview = true
-                defaults.set(false, forKey: Keys.backgroundPushEnabled)
-                defaults.set(true, forKey: Keys.backgroundPushNeedsReview)
-            }
         }
         self.selectedMetrics = selection.metrics
         self.backgroundPushEnabled = pushEnabled

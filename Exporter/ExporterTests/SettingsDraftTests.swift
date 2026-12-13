@@ -197,6 +197,49 @@ struct SettingsDraftTests {
         }
     }
 
+    /// 写回选择后、关闭推送前被杀：「需复核」已落盘、推送开关仍为开、选择已写回。
+    /// 重启后不得恢复推送，用户仍看到复核提示。
+    @Test func interruptedPauseNeverResumesPushOnRelaunch() throws {
+        try withDefaults { defaults in
+            defaults.set(["settings.endpoint": "https://saved.test/hook", "settings.backupEndpoint": "",
+                          "settings.authHeader": ""], forKey: "settings.endpointConfiguration")
+            defaults.set(true, forKey: "settings.backgroundPushEnabled")
+            defaults.set(true, forKey: "settings.backgroundPushNeedsReview")
+            defaults.set(HealthMetric.registered.map(\.rawValue), forKey: "settings.selectedMetrics")
+
+            let settings = AppSettings(defaults: defaults)
+            #expect(!settings.backgroundPushEnabled)
+            #expect(settings.backgroundPushNeedsReview)
+            #expect(!defaults.bool(forKey: "settings.backgroundPushEnabled"))
+            #expect(BackgroundDelivery(settings: settings, health: HealthKitManager()).currentConfiguration() == nil)
+
+            let relaunched = AppSettings(defaults: defaults)
+            #expect(!relaunched.backgroundPushEnabled)
+            #expect(relaunched.backgroundPushNeedsReview)
+            #expect(BackgroundDelivery(settings: relaunched, health: HealthKitManager()).currentConfiguration() == nil)
+        }
+    }
+
+    /// 较早中断：只写了「需复核」，缺键或损坏值仍在、推送仍开。重启继续暂停并完成写回。
+    @Test func pauseInterruptedBeforeWriteBackStaysPaused() throws {
+        let stored: [Any?] = [nil, ["stepCount", 42] as [Any]]
+        for value in stored {
+            try withDefaults { defaults in
+                defaults.set(true, forKey: "settings.backgroundPushEnabled")
+                defaults.set(true, forKey: "settings.backgroundPushNeedsReview")
+                if let value { defaults.set(value, forKey: "settings.selectedMetrics") }
+
+                let settings = AppSettings(defaults: defaults)
+                #expect(!settings.backgroundPushEnabled)
+                #expect(settings.backgroundPushNeedsReview)
+                #expect(defaults.stringArray(forKey: "settings.selectedMetrics") != nil)
+                let relaunched = AppSettings(defaults: defaults)
+                #expect(!relaunched.backgroundPushEnabled)
+                #expect(relaunched.backgroundPushNeedsReview)
+            }
+        }
+    }
+
     @Test func missingSelectionWithPushOffKeepsTheDefaultWithoutReview() throws {
         try withDefaults { defaults in
             defaults.set(["settings.endpoint": "https://saved.test/hook", "settings.backupEndpoint": "",

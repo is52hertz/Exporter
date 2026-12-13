@@ -58,7 +58,8 @@ final class BackgroundDelivery {
     }
 
     func currentConfiguration() -> BackgroundPush.Configuration? {
-        guard settings.backgroundPushEnabled else { return nil }
+        // 指标范围待复核时不推送，即使开关的存储值仍为开。
+        guard settings.backgroundPushEnabled, !settings.backgroundPushNeedsReview else { return nil }
         let endpoint = settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let backupEndpoint = settings.backupEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard HTTPSender.validatedURL(endpoint) != nil,
