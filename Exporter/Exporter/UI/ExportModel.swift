@@ -79,7 +79,10 @@ final class ExportModel {
     // 大导出确认弹层（非 nil 即显示）
     var confirm: LargeExportConfirm?
 
+    /// 确认弹层背后的估算读取。新的读取开始前先取消并等它收尾，避免新旧两轮查询叠加。
     private var fetchTask: Task<Void, Never>?
+    /// 当前估算的标识：只有仍是当前估算的结果才写回弹层，迟到结果不会覆盖新结果。
+    private var estimateID: UUID?
     private var pendingOutcome: HealthKitManager.FetchOutcome?
 
     /// 大导出确认状态。estimatedCount 为 nil 表示仍在估算。
@@ -278,74 +281,117 @@ final class ExportModel {
         }
         clearManualSendFeedback()
         errorMessage = nil
-        let threshold = TimeInterval(settings.largeExportThresholdDays) * 86_400
-        let span = exportSpanSeconds()           // nil = 全部历史
-        let exceeds = (span == nil) || (span! > threshold)
-        if exceeds {
-            presentConfirm()
-        } else {
-            runExport(mode: settings.mode, start: rangeStartIfNeeded, end: rangeEndIfNeeded,
-                      isFullIncremental: settings.mode == .incremental)
+        let snap = makeSnapshot()
+        let metrics = selectedMetricsInOrder
+        let progress = snap.mode == .incremental ? health.progressDates(for: metrics) : [:]
+        switch Self.exportPlan(snapshot: snap, metrics: metrics, progress: progress, now: Date()) {
+        case .confirm(let spanText):
+            presentConfirm(snapshot: snap, spanText: spanText)
+        case .direct(let unprogressed):
+            runExport(snapshot: snap, metrics: metrics, unprogressed: unprogressed)
         }
     }
 
-    private var rangeStartIfNeeded: Date? { settings.mode == .range ? settings.rangeStart : nil }
-    private var rangeEndIfNeeded: Date? { settings.mode == .range ? settings.rangeEnd : nil }
+    /// 开始导出前的判断结果。
+    enum ExportPlan: Equatable {
+        /// 跨度超过阈值或无法确定：先弹确认。
+        case confirm(spanText: String)
+        /// 直接读取。unprogressed 是没有有效进度的指标（新加、进度损坏、旧版本未记时间）：
+        /// 它们会从头读取，读完后若含早于阈值的数据，改为弹确认，不直接生成文件。
+        case direct(unprogressed: Set<HealthMetric>)
+    }
 
-    /// 估算导出跨度（秒）；nil 表示“全部历史”（无上界）。
-    private func exportSpanSeconds() -> TimeInterval? {
-        switch settings.mode {
+    /// 按快照决定是否先弹大导出确认。增量模式按所选指标里最旧的进度时间估算跨度；
+    /// 所选指标都没有有效进度时按全部历史提示。internal：供单测。
+    static func exportPlan(snapshot: ExportSnapshot, metrics: [HealthMetric],
+                           progress: [HealthMetric: Date], now: Date) -> ExportPlan {
+        let threshold = TimeInterval(snapshot.thresholdDays) * 86_400
+        func days(_ span: TimeInterval) -> Int { max(1, Int((span / 86_400).rounded())) }
+        switch snapshot.mode {
         case .range:
-            return settings.rangeEnd.timeIntervalSince(settings.rangeStart)
+            let span = snapshot.rangeEnd.timeIntervalSince(snapshot.rangeStart)
+            return span > threshold
+                ? .confirm(spanText: "本次将导出指定时间段约 \(days(span)) 天的数据。")
+                : .direct(unprogressed: [])
         case .incremental:
-            guard let last = settings.lastSyncDate else { return nil }
-            return Date().timeIntervalSince(last)
+            let unprogressed = metrics.filter { progress[$0] == nil }
+            guard let oldest = metrics.compactMap({ progress[$0] }).min() else {
+                return .confirm(spanText: "所选指标尚未同步过，本次将导出全部历史数据，可能较多。")
+            }
+            let span = now.timeIntervalSince(oldest)
+            guard span > threshold else { return .direct(unprogressed: Set(unprogressed)) }
+            var text = "本次将导出自上次同步约 \(days(span)) 天的数据。"
+            if !unprogressed.isEmpty {
+                text += "另有\(metricList(unprogressed))还没有同步进度，将导出全部历史。"
+            }
+            return .confirm(spanText: text)
         }
     }
 
-    private func spanText() -> String {
-        switch settings.mode {
-        case .range:
-            let days = max(1, Int((settings.rangeEnd.timeIntervalSince(settings.rangeStart) / 86_400).rounded()))
-            return "本次将导出指定时间段约 \(days) 天的数据。"
-        case .incremental:
-            if let last = settings.lastSyncDate {
-                let days = max(1, Int((Date().timeIntervalSince(last) / 86_400).rounded()))
-                return "本次将导出自上次同步约 \(days) 天的数据。"
-            } else {
-                return "尚未同步过，本次将导出全部历史数据，可能较多。"
+    /// 读取结果里，没有有效进度且含早于阈值数据的指标（按注册顺序）。在后台线程调用。
+    nonisolated static func unprogressedHistory(in samples: [HealthSample], unprogressed: Set<HealthMetric>,
+                                                thresholdDays: Int, now: Date) -> [HealthMetric] {
+        guard !unprogressed.isEmpty else { return [] }
+        let cutoff = now.addingTimeInterval(-TimeInterval(thresholdDays) * 86_400)
+        var found = Set<HealthMetric>()
+        // samples 已按 start 升序：遇到不早于阈值的样本即可停止。
+        for sample in samples {
+            guard sample.start < cutoff else { break }
+            if let metric = HealthMetric(rawValue: sample.type), unprogressed.contains(metric) {
+                found.insert(metric)
+                if found.count == unprogressed.count { break }
             }
         }
+        return HealthMetric.registered.filter(found.contains)
+    }
+
+    /// 「「心率」「步数」等 5 项指标」式的简短列表。
+    nonisolated static func metricList(_ metrics: [HealthMetric]) -> String {
+        let names = "「" + metrics.prefix(3).map(\.displayName).joined(separator: "」「") + "」"
+        return metrics.count > 3 ? "\(names)等 \(metrics.count) 项指标" : names
     }
 
     // MARK: 确认流程
 
-    private func presentConfirm() {
-        let snap = makeSnapshot()
+    private func presentConfirm(snapshot snap: ExportSnapshot, spanText: String) {
         confirmSnapshot = snap
-        let recent = snap.thresholdDays
-        confirm = LargeExportConfirm(spanText: spanText(), estimatedCount: nil, recentDays: recent)
+        confirm = LargeExportConfirm(spanText: spanText, estimatedCount: nil, recentDays: snap.thresholdDays)
 
         let metrics = selectedMetricsInOrder
         let mode = snap.mode
         let start = snap.mode == .range ? snap.rangeStart : nil
         let end = snap.mode == .range ? snap.rangeEnd : nil
 
-        fetchTask?.cancel()
-        pendingOutcome = nil
+        let previous = cancelFetchTask()
+        let id = UUID()
+        estimateID = id
         fetchTask = Task { [weak self] in
-            guard let self else { return }
+            // 上一轮估算已取消：等它的查询停止后再开始，同时进行的查询不超过一轮的上限。
+            await previous?.value
+            guard let self, !Task.isCancelled, self.estimateID == id else { return }
             do {
                 let outcome = try await self.health.fetch(metrics: metrics, mode: mode, start: start, end: end)
-                if Task.isCancelled { return }
+                guard !Task.isCancelled, self.estimateID == id else { return }
                 self.pendingOutcome = outcome
                 self.confirm?.estimatedCount = outcome.samples.count
             } catch {
-                if Task.isCancelled { return }
+                guard !Task.isCancelled, self.estimateID == id else { return }
+                self.estimateID = nil
                 self.confirm = nil
+                self.confirmSnapshot = nil
                 self.errorMessage = error.localizedDescription
             }
         }
+    }
+
+    /// 取消当前估算并让它的结果作废；返回被取消的任务，新读取可先等它收尾。
+    private func cancelFetchTask() -> Task<Void, Never>? {
+        let previous = fetchTask
+        previous?.cancel()
+        fetchTask = nil
+        estimateID = nil
+        pendingOutcome = nil
+        return previous
     }
 
     /// 继续导出全部：复用确认阶段已取的样本，不重复查询。
@@ -357,7 +403,7 @@ final class ExportModel {
         let snap = confirmSnapshot ?? makeSnapshot()
         confirm = nil
         confirmSnapshot = nil
-        pendingOutcome = nil
+        _ = cancelFetchTask()
         Task {
             defer { isWorking = false }
             await finishExport(outcome: outcome, isFullIncremental: outcome.isIncremental, snapshot: snap)
@@ -373,13 +419,14 @@ final class ExportModel {
         let metrics = selectedMetricsInOrder
         confirm = nil
         confirmSnapshot = nil
-        fetchTask?.cancel()
-        pendingOutcome = nil
+        let previous = cancelFetchTask()
         let recentSnap = Self.recentSnapshot(from: snap, now: Date())
         let start = recentSnap.rangeStart
         let end = recentSnap.rangeEnd
         Task {
             defer { isWorking = false }
+            // 先等被取消的全量估算停止，再发起最近 N 天的查询。
+            await previous?.value
             do {
                 let outcome = try await health.fetch(metrics: metrics, mode: .range, start: start, end: end)
                 await finishExport(outcome: outcome, isFullIncremental: false, snapshot: recentSnap)
@@ -390,24 +437,42 @@ final class ExportModel {
     }
 
     func confirmCancel() {
-        fetchTask?.cancel()
-        pendingOutcome = nil
+        _ = cancelFetchTask()
         confirm = nil
         confirmSnapshot = nil
     }
 
     // MARK: 执行
 
-    private func runExport(mode: SyncMode, start: Date?, end: Date?, isFullIncremental: Bool) {
+    private func runExport(snapshot snap: ExportSnapshot, metrics: [HealthMetric], unprogressed: Set<HealthMetric>) {
         // 连点守护：同步置 isWorking（原来在 Task 体内，同一 runloop 内连点会双启动）。
         guard !isWorking else { return }
         isWorking = true
-        let snap = makeSnapshot()
-        let metrics = selectedMetricsInOrder
+        let isFullIncremental = snap.mode == .incremental
+        let start = snap.mode == .range ? snap.rangeStart : nil
+        let end = snap.mode == .range ? snap.rangeEnd : nil
+        let mode = snap.mode
+        let thresholdDays = snap.thresholdDays
+        let previous = cancelFetchTask()
         Task {
             defer { isWorking = false }
+            await previous?.value
             do {
                 let outcome = try await health.fetch(metrics: metrics, mode: mode, start: start, end: end)
+                // 没有有效进度的指标是从头读的：含早于阈值的数据时改为弹确认（条数已知），不直接生成文件。
+                let now = Date()
+                let history = await Task.detached(priority: .userInitiated) {
+                    Self.unprogressedHistory(in: outcome.samples, unprogressed: unprogressed,
+                                             thresholdDays: thresholdDays, now: now)
+                }.value
+                if !history.isEmpty {
+                    confirmSnapshot = snap
+                    pendingOutcome = outcome
+                    confirm = LargeExportConfirm(
+                        spanText: "\(Self.metricList(history))还没有同步进度，本次将导出全部历史数据，可能较多。",
+                        estimatedCount: outcome.samples.count, recentDays: snap.thresholdDays)
+                    return
+                }
                 await finishExport(outcome: outcome, isFullIncremental: isFullIncremental, snapshot: snap)
             } catch {
                 errorMessage = error.localizedDescription
@@ -429,6 +494,11 @@ final class ExportModel {
             start: snapshot.mode == .range ? snapshot.rangeStart : nil,
             end: snapshot.mode == .range ? snapshot.rangeEnd : nil
         )
+        // 增量读取没有任何指标拿到有效进度（如全部未授权被跳过）：不生成文件、不报成功、不刷新同步时间。
+        if isFullIncremental && outcome.pendingAnchors.isEmpty {
+            errorMessage = "所选指标都无法读取（可能未授权），没有生成文件，也没有更新同步进度。"
+            return
+        }
         do {
             let health = self.health
             let profile = await Task.detached(priority: .userInitiated) { health.readProfile() }.value

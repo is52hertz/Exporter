@@ -279,6 +279,11 @@ private func makeIsolatedSettings(storedThreshold: Int?) -> AppSettings {
     return AppSettings(defaults: suite)
 }
 
+/// 没有任何进度的 anchor 存储（独立前缀），让测试不受宿主 App 已保存进度的影响。
+private func emptyAnchorStore() -> AnchorStore {
+    AnchorStore(keyPrefix: "test.noProgress.\(UUID().uuidString)")
+}
+
 @MainActor
 struct RobustnessTests {
 
@@ -331,7 +336,7 @@ struct RobustnessTests {
     /// 可观测断言：估算弹层从未出现（若未被拦截，全历史路径会同步进入 presentConfirm）。
     @Test func startExportRejectedWhileExportRunning() {
         let settings = makeIsolatedSettings(storedThreshold: nil)
-        let model = ExportModel(settings: settings, health: HealthKitManager())
+        let model = ExportModel(settings: settings, health: HealthKitManager(anchorStore: emptyAnchorStore()))
         #expect(model.canRead)   // 默认全选，保证走全历史 → presentConfirm 路径
         model.isWorking = true
         model.startExport()
@@ -433,10 +438,10 @@ struct SmallFixTests {
 
     @Test func confirmSnapshotIsolatedFromLaterSettingChanges() {
         let settings = makeIsolatedSettings(storedThreshold: nil)
-        let model = ExportModel(settings: settings, health: HealthKitManager())
+        let model = ExportModel(settings: settings, health: HealthKitManager(anchorStore: emptyAnchorStore()))
         #expect(model.canRead)
         settings.mode = .incremental
-        settings.lastSyncDate = nil          // 触发全部历史 → 弹层
+        settings.lastSyncDate = nil          // 无任何指标进度 → 全部历史 → 弹层
         model.startExport()
         let snap = model.confirmSnapshot
         #expect(snap != nil)

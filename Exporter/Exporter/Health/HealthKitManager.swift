@@ -98,10 +98,22 @@ final class HealthKitManager {
         }
     }
 
-    // 二者均为 Sendable / 线程安全，标 nonisolated 以便后台线程的查询方法访问。
-    private nonisolated let healthStore = HKHealthStore()
-    private nonisolated let anchorStore = AnchorStore()
-    private nonisolated let backgroundAnchorStore = AnchorStore(keyPrefix: "backgroundAnchor")
+    // 均为 Sendable / 线程安全，标 nonisolated 以便后台线程的查询方法访问。
+    private nonisolated let healthStore: HKHealthStore
+    private nonisolated let anchorStore: AnchorStore
+    private nonisolated let backgroundAnchorStore: AnchorStore
+    /// 样本查询的启动与停止；单测注入假实现，线上直接执行 HKQuery。
+    private nonisolated let queryEngine: HealthQueryEngine
+
+    init(anchorStore: AnchorStore = AnchorStore(),
+         backgroundAnchorStore: AnchorStore = AnchorStore(keyPrefix: "backgroundAnchor"),
+         queryEngine: HealthQueryEngine? = nil) {
+        let store = HKHealthStore()
+        self.healthStore = store
+        self.anchorStore = anchorStore
+        self.backgroundAnchorStore = backgroundAnchorStore
+        self.queryEngine = queryEngine ?? .live(store)
+    }
 
     /// 同时进行的 HealthKit 查询上限（全量近 200 类型，避免无界并发）。
     private nonisolated static let maxConcurrentQueries = 12
@@ -296,6 +308,8 @@ final class HealthKitManager {
         struct PendingAnchor: Sendable {
             let metric: HealthMetric
             let anchorData: Data
+            /// 发起这次查询的时间。提交时作为该指标的进度时间，比提交时刻更保守。
+            var readAt: Date = Date()
         }
     }
 
@@ -316,24 +330,29 @@ final class HealthKitManager {
                     do {
                         switch mode {
                         case .incremental:
+                            let readAt = Date()
                             let (samples, anchorData) = try await self.fetchIncremental(
                                 metric, maxLookback: maxLookback, anchors: anchorsToRead)
-                            let pending = anchorData.map { FetchOutcome.PendingAnchor(metric: metric, anchorData: $0) }
+                            let pending = anchorData.map {
+                                FetchOutcome.PendingAnchor(metric: metric, anchorData: $0, readAt: readAt)
+                            }
                             return (samples, pending, nil)
                         case .range:
                             let samples = try await self.fetchRange(metric, start: start, end: end, maxLookback: maxLookback)
                             return (samples, nil, nil)
                         }
-                    } catch where Self.shouldSkip(error, metric: metric) {
+                    } catch where !Self.isCancellation(error) && Self.shouldSkip(error, metric: metric) {
                         // 授权未决/被拒（授权面板可能隐藏部分类型）或逐对象授权类型未授权：
-                        // 跳过该指标并上报，不让单个指标炸掉整体导出。
+                        // 跳过该指标并上报，不让单个指标炸掉整体导出。取消优先：取消时不能被当成跳过吞掉。
                         return ([], nil, metric)
                     }
                 }
             }
 
+            // 每次补发查询前都检查取消：已取消的读取不再启动新查询，抛出后任务组会取消并等待在途查询收尾。
             var nextIndex = 0
             while nextIndex < min(Self.maxConcurrentQueries, metrics.count) {
+                try Task.checkCancellation()
                 submit(metrics[nextIndex], to: &group)
                 nextIndex += 1
             }
@@ -342,6 +361,7 @@ final class HealthKitManager {
             var anchors: [FetchOutcome.PendingAnchor] = []
             var skipped: [HealthMetric] = []
             while let part = try await group.next() {
+                try Task.checkCancellation()
                 all += part.samples
                 if let anchor = part.anchor { anchors.append(anchor) }
                 if let metric = part.skipped { skipped.append(metric) }
@@ -350,6 +370,7 @@ final class HealthKitManager {
                     nextIndex += 1
                 }
             }
+            try Task.checkCancellation()
             return FetchOutcome(samples: all.sorted { $0.start < $1.start },
                                 pendingAnchors: anchors,
                                 isIncremental: mode == .incremental,
@@ -360,6 +381,10 @@ final class HealthKitManager {
     /// 单指标查询失败是否应跳过（而非让整体导出失败）：
     /// 授权未决/被拒的指标（部分类型不出现在授权面板，用户无法授予），
     /// 以及逐对象授权类型（视力处方/用药）的任何错误。
+    private nonisolated static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || Task.isCancelled
+    }
+
     private nonisolated static func shouldSkip(_ error: Error, metric: HealthMetric) -> Bool {
         if isPerObjectAuthorized(metric) { return true }
         if let hkError = error as? HKError {
@@ -373,8 +398,17 @@ final class HealthKitManager {
     func commit(_ outcome: FetchOutcome, background: Bool = false) {
         let store = background ? backgroundAnchorStore : anchorStore
         for pending in outcome.pendingAnchors {
-            store.saveArchivedAnchor(pending.anchorData, for: pending.metric)
+            store.saveArchivedAnchor(pending.anchorData, for: pending.metric, readAt: pending.readAt)
         }
+    }
+
+    /// 手动增量里各指标有效进度的读取时间；缺失、解档失败或没有时间的指标不在结果里。
+    nonisolated func progressDates(for metrics: [HealthMetric]) -> [HealthMetric: Date] {
+        var dates: [HealthMetric: Date] = [:]
+        for metric in metrics {
+            if let date = anchorStore.progressDate(for: metric) { dates[metric] = date }
+        }
+        return dates
     }
 
     // MARK: 增量查询
@@ -386,21 +420,11 @@ final class HealthKitManager {
         guard let type = metric.sampleType else { return ([], nil) }
         let storedAnchor = anchors.anchor(for: metric)
         let predicate = Self.lookbackPredicate(maxLookback)
-        let (samples, newAnchor): ([HKSample], HKQueryAnchor?) = try await withCheckedThrowingContinuation { continuation in
-            let query = HKAnchoredObjectQuery(
-                type: type,
-                predicate: predicate,
-                anchor: storedAnchor,
-                limit: HKObjectQueryNoLimit
-            ) { _, samples, _, newAnchor, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(returning: (samples ?? [], newAnchor))
-                }
-            }
-            healthStore.execute(query)
+        let engine = queryEngine
+        let (samples, newAnchor) = try await Self.runOnce { finish in
+            engine.anchoredQuery(type, predicate, storedAnchor, finish)
         }
+        try Task.checkCancellation()
         let anchorData = newAnchor.flatMap { AnchorStore.archive($0) }
         return (Self.convert(samples, metric: metric), anchorData)
     }
@@ -421,6 +445,7 @@ final class HealthKitManager {
         let sort = [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)]
         let samples = try await runSampleQuery(type, predicate: predicate,
                                                limit: HKObjectQueryNoLimit, sort: sort)
+        try Task.checkCancellation()
         return Self.convert(samples, metric: metric)
     }
 
@@ -429,20 +454,26 @@ final class HealthKitManager {
                                             predicate: NSPredicate?,
                                             limit: Int,
                                             sort: [NSSortDescriptor]) async throws -> [HKSample] {
-        try await withCheckedThrowingContinuation { continuation in
-            let query = HKSampleQuery(
-                sampleType: type,
-                predicate: predicate,
-                limit: limit,
-                sortDescriptors: sort
-            ) { _, samples, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(returning: samples ?? [])
-                }
+        let engine = queryEngine
+        return try await Self.runOnce { finish in
+            engine.sampleQuery(type, predicate, limit, sort, finish)
+        }
+    }
+
+    /// 把回调式查询接成 async：已取消就不启动；取消时停止已启动的查询并立即以取消结束，
+    /// 不等系统在停止后回调。取消、迟到回调和重复回调只有第一次生效。
+    nonisolated static func runOnce<Value>(
+        _ start: (_ finish: @escaping @Sendable (Result<Value, Error>) -> Void) -> HealthQueryStop
+    ) async throws -> Value {
+        try Task.checkCancellation()
+        let gate = QueryCompletionGate<Value>()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard gate.begin(continuation) else { return }
+                gate.started(start { gate.finish($0) })
             }
-            healthStore.execute(query)
+        } onCancel: {
+            gate.cancel()
         }
     }
 
