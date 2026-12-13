@@ -541,6 +541,11 @@ final class ExportModel {
     func send() async {
         guard showPreview, !isWorking, !Task.isCancelled else { return }
         clearManualSendFeedback()
+        // 已配置的地址与鉴权读不出（如设备锁定）时停止发送，不退回无鉴权或旧地址。
+        guard settings.reloadEndpointRecordIfUnavailable() else {
+            errorMessage = AppSettings.endpointRecordUnavailableMessage
+            return
+        }
         guard settings.hasEndpoint else {
             errorMessage = "未配置 API endpoint，可在设置中填写，或使用分享导出。"
             return

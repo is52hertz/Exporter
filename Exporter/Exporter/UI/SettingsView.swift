@@ -99,7 +99,9 @@ struct SettingsView: View {
                             .accessibilityIdentifier("primary-endpoint")
                     }
                     if !draft.connection.trimmedEndpoint.isEmpty, !draft.connection.hasValidPrimaryEndpoint {
-                        Text("请输入完整的主地址，以 https:// 开头。")
+                        Text(HTTPSender.hasEmbeddedCredentials(draft.connection.trimmedEndpoint)
+                             ? "地址里不能包含用户名或密码，请把凭据填到 Authorization 头。"
+                             : "请输入完整的主地址，以 https:// 开头。")
                             .font(.footnote)
                             .foregroundStyle(.red)
                     }
@@ -126,9 +128,20 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     }
-                    TextField("Authorization 头（可选）", text: $editor.draft.connection.authorizationHeader)
+                    // 遮挡输入：已保存的值只以圆点显示，重新输入会整体替换。
+                    SecureField("Authorization 头（可选）", text: $editor.draft.connection.authorizationHeader)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .accessibilityIdentifier("authorization-header")
+                    if settings.isEndpointRecordUnavailable {
+                        Text("暂时无法读取已保存的地址和鉴权信息（设备锁定时可能读不到），发送已停止。解锁后重新打开设置；填写新地址并点「完成」会替换原配置。")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    } else if settings.endpointSaveFailed {
+                        Text("未能保存到钥匙串，原配置保持不变。请解锁设备后重试。")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
                 } header: {
                     Text("远程 API")
                 } footer: {

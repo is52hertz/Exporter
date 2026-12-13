@@ -59,7 +59,9 @@ final class BackgroundDelivery {
 
     func currentConfiguration() -> BackgroundPush.Configuration? {
         // 指标范围待复核时不推送，即使开关的存储值仍为开。
-        guard settings.backgroundPushEnabled, !settings.backgroundPushNeedsReview else { return nil }
+        // 钥匙串里的地址与鉴权读不出时也不推送（此时地址本就为空，这里显式挡住）。
+        guard settings.backgroundPushEnabled, !settings.backgroundPushNeedsReview,
+              !settings.isEndpointRecordUnavailable else { return nil }
         let endpoint = settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let backupEndpoint = settings.backupEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard HTTPSender.validatedURL(endpoint) != nil,
@@ -94,6 +96,8 @@ final class BackgroundDelivery {
             observers[metric] = health.observe(metric) { [weak self] query, completion in
                 // A wake can already be queued ahead of the deferred settings refresh. Evaluate
                 // it with the saved replacement, not the revoked snapshot.
+                // 启动时钥匙串不可读（如锁屏）的话，每次唤醒重试读取；仍读不出则不发送。
+                self?.settings.reloadEndpointRecordIfUnavailable()
                 self?.refreshSettingsIfNeeded()
                 guard let self, self.observers[metric] === query else {
                     completion()

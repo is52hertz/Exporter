@@ -128,7 +128,9 @@ final class PerObjectAuthSequencer {
             } catch let error as HKError where error.code == .errorUserCanceled {
                 // 用户关掉面板：正常结束。
             } catch {
-                logger.error("\(name, privacy: .public) per-object authorization failed: \(error.localizedDescription, privacy: .public)")
+                // 只记阶段与错误域 / 错误码，不公开记录系统错误描述。
+                let nsError = error as NSError
+                logger.error("\(name, privacy: .public) per-object authorization failed: \(nsError.domain, privacy: .public) \(nsError.code, privacy: .public)")
                 ok = false
             }
             pending.result = ok
