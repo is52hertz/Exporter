@@ -269,10 +269,10 @@ final class HealthKitManager {
 
     /// 最早样本探测的结果。
     nonisolated enum OldestProbe: Sendable, Equatable {
-        /// 没有数据，或未授权（读不到 = 空；逐对象类型的任何错误同读取时一样按跳过处理）。
+        /// 没有数据（含未授权时 HealthKit 返回的空结果），或明确的授权未决 / 被拒错误。
         case empty
         case oldest(Date)
-        /// 其他错误：数据范围未知，调用方应按全部历史对待。
+        /// 其他查询错误（逐对象类型也一样）：数据范围未知，调用方应按全部历史对待。
         case failed
     }
 
@@ -312,7 +312,9 @@ final class HealthKitManager {
             return samples.first.map { .oldest($0.startDate) } ?? .empty
         } catch where Self.isCancellation(error) {
             throw error
-        } catch where Self.shouldSkip(error, metric: metric) {
+        } catch where Self.isExplicitlyUnauthorized(error) {
+            // 探测只把明确的「授权被拒 / 未决」当作读不到；逐对象类型也一样。
+            // 其他查询错误（如数据库暂不可用）一律是范围未知，不能借用完整读取对逐对象类型的宽松跳过。
             return .empty
         } catch {
             return .failed
@@ -439,11 +441,14 @@ final class HealthKitManager {
 
     private nonisolated static func shouldSkip(_ error: Error, metric: HealthMetric) -> Bool {
         if isPerObjectAuthorized(metric) { return true }
-        if let hkError = error as? HKError {
-            return hkError.code == .errorAuthorizationNotDetermined
-                || hkError.code == .errorAuthorizationDenied
-        }
-        return false
+        return isExplicitlyUnauthorized(error)
+    }
+
+    /// 明确的授权错误：授权未决或被拒。
+    nonisolated static func isExplicitlyUnauthorized(_ error: Error) -> Bool {
+        guard let hkError = error as? HKError else { return false }
+        return hkError.code == .errorAuthorizationNotDetermined
+            || hkError.code == .errorAuthorizationDenied
     }
 
     /// 提交一次增量读取的 anchor（仅在用户确认导出后调用）。

@@ -409,6 +409,72 @@ struct LargeExportProgressTests {
         h.model.confirmCancel()
     }
 
+    /// 逐对象类型（用药、验光）探测遇到非授权错误：不能借用完整读取的宽松跳过，判为 .failed。
+    @Test(arguments: ["medicationDoseEvent", "visionPrescription"])
+    func perObjectProbeNonAuthorizationErrorFails(_ raw: String) async throws {
+        let fake = FakeQueryEngine { _ in .failure(HKError(.errorDatabaseInaccessible)) }
+        let health = HealthKitManager(queryEngine: fake.engine)
+        let results = try await health.probeOldest([metric(raw)])
+        #expect(results[metric(raw)] == .failed)
+    }
+
+    /// 逐对象类型探测遇到明确的授权未决 / 被拒，或正常的空数组：仍是 .empty。
+    @Test(arguments: ["medicationDoseEvent", "visionPrescription"])
+    func perObjectProbeExplicitUnauthorizedIsEmpty(_ raw: String) async throws {
+        for error in [HKError(.errorAuthorizationNotDetermined), HKError(.errorAuthorizationDenied)] {
+            let fake = FakeQueryEngine { _ in .failure(error) }
+            let health = HealthKitManager(queryEngine: fake.engine)
+            let results = try await health.probeOldest([metric(raw)])
+            #expect(results[metric(raw)] == .empty)
+        }
+        let fake = FakeQueryEngine { _ in .samples([]) }
+        let results = try await HealthKitManager(queryEngine: fake.engine).probeOldest([metric(raw)])
+        #expect(results[metric(raw)] == .empty)
+    }
+
+    /// 刚同步过步数，新加用药 / 验光且探测出非授权错误：读前弹「范围未知」，可取消，取消后不写不提交。
+    @Test(arguments: ["medicationDoseEvent", "visionPrescription"])
+    func perObjectProbeErrorPromptsWithSyncedSteps(_ raw: String) async {
+        let target = metric(raw).sampleType!.identifier
+        let h = Harness(selected: [metric("stepCount"), metric(raw)]) { call in
+            if call.anchored { return .block }
+            return call.identifier == target ? .failure(HKError(.errorDatabaseInaccessible)) : .samples([])
+        }
+        defer { h.cleanUp() }
+        let stepProgress = Date().addingTimeInterval(-3600)
+        h.saveProgress(metric("stepCount"), at: stepProgress)
+
+        h.model.startExport()
+        await waitUntil { h.model.confirm != nil || !h.model.isWorking }
+        #expect(h.model.confirm?.spanText.contains("无法确认「\(metric(raw).displayName)」的数据范围") == true)
+        #expect(h.model.confirm?.estimatedCount == nil, "确认出现在完整读取完成之前")
+        #expect(h.fake.calls.filter(\.isProbe).count == 1, "有进度的步数不探测")
+        await h.finished()
+        h.model.confirmCancel()
+        await waitUntil { h.fake.stopped.count == h.fake.calls.filter(\.anchored).count }
+        #expect(h.model.confirm == nil)
+        #expect(h.model.exportFileURL == nil)
+        #expect(h.settings.lastSyncDate == nil)
+        #expect(h.anchors.progress(for: metric(raw)) == .none)
+        #expect(h.anchors.progressDate(for: metric("stepCount")) == stepProgress)
+    }
+
+    /// 刚同步过步数，新加用药 / 验光但明确未授权：不弹提示，直接导出。
+    @Test(arguments: ["medicationDoseEvent", "visionPrescription"])
+    func perObjectProbeExplicitUnauthorizedDoesNotPrompt(_ raw: String) async {
+        let target = metric(raw).sampleType!.identifier
+        let h = Harness(selected: [metric("stepCount"), metric(raw)]) { call in
+            call.identifier == target ? .failure(HKError(.errorAuthorizationDenied)) : .samples([])
+        }
+        defer { h.cleanUp() }
+        h.saveProgress(metric("stepCount"), at: Date().addingTimeInterval(-3600))
+
+        h.model.startExport()
+        await waitUntil { h.model.showPreview || h.model.confirm != nil || h.model.errorMessage != nil }
+        #expect(h.model.confirm == nil)
+        #expect(h.model.showPreview)
+    }
+
     /// 探测遇到授权未决：与读取时一样视为读不到（空），不提示。
     @Test func probeAuthorizationErrorCountsAsEmpty() async {
         let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
@@ -701,10 +767,31 @@ struct EstimateCancellationTests {
     }
 
     /// 逐对象类型走同一条安全的样本查询路径探测，不触发 NSException（真实 HealthKit，模拟器上未授权）。
+    /// 同时记录模拟器上这两类在「未授权 / 没选任何对象」常态下的真实结果：这种常态不能被判为 .failed，
+    /// 否则从没共享过处方的用户每次导出都会被提示。
     @Test func perObjectTypesProbeOldestSafely() async throws {
+        let engine = HealthQueryEngine.live(HKHealthStore())
+        let sort = [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)]
+        var observed: [String] = []
+        for raw in ["visionPrescription", "medicationDoseEvent"] {
+            let type = try #require(metric(raw).sampleType)
+            do {
+                let samples = try await HealthKitManager.runOnce { finish in
+                    engine.sampleQuery(type, nil, 1, sort, finish)
+                }
+                observed.append("\(raw)=samples:\(samples.count)")
+            } catch {
+                let ns = error as NSError
+                observed.append("\(raw)=error:\(ns.domain):\(ns.code)")
+            }
+        }
+        // 2026-12-13 模拟器（iOS 27.3，从未请求授权）实测：两类都是 samples:0，没有错误。
+        print("PROBE-OBSERVE \(observed.joined(separator: " "))")
+
         let manager = HealthKitManager()
         let results = try await manager.probeOldest([metric("visionPrescription"), metric("medicationDoseEvent")])
         #expect(results.count == 2)
+        #expect(!results.values.contains(.failed), "PROBE-OBSERVE \(observed) -> \(results)")
     }
 
     /// 逐对象授权类型的任何错误平时会被跳过；取消时必须以取消结束，不能当成「跳过」返回结果。
