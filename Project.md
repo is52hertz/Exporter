@@ -49,7 +49,7 @@ Exporter/Exporter/
   Store/
     AnchorStore.swift          增量 anchor 持久化（nonisolated struct，UserDefaults）
     AppSettings.swift          @MainActor @Observable 用户配置（地址 + Authorization 头存钥匙串，其余存 UserDefaults）
-    EndpointRecordStore.swift  钥匙串封装：地址与鉴权作为一条绑定记录（AfterFirstUnlockThisDeviceOnly）；测试用内存实现
+    EndpointRecordStore.swift  钥匙串封装：地址与鉴权作为一条绑定记录（AfterFirstUnlockThisDeviceOnly），每次保存写新候选项、读回核对后才切换 UserDefaults 里的生效 id；EndpointRecordVault 在后台串行队列读写
   UI/
     ExportModel.swift          @MainActor @Observable，UI 状态/流程单一来源（懒探测缓存）
     JSONPreviewView.swift      预览 sheet：摘要卡 + 截断片段 + 文件 ShareLink + 发送

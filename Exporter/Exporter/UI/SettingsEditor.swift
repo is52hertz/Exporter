@@ -32,6 +32,8 @@ final class SettingsEditor {
     private(set) var notificationEnableTask: Task<Void, Never>?
     private(set) var isEnablingNotifications = false
     private(set) var notificationEnableFailed = false
+    /// 正在把地址写入钥匙串并核对；期间整页不可编辑，也不能取消。
+    private(set) var isSaving = false
     @ObservationIgnored private var lastNotificationEnableAttempt: UUID?
     @ObservationIgnored private let permissions: NotificationPermissions
 
@@ -47,7 +49,10 @@ final class SettingsEditor {
 
     /// 地址有效且没有正在等待的通知权限查询时才能「完成」：
     /// 等待期间开关已显示为开，此时保存会存下旧值并丢掉查询结果。
-    var canSave: Bool { draft.connection.isValid && !isEnablingNotifications }
+    /// 钥匙串读取或保存进行中也不能「完成」。
+    var canSave: Bool {
+        draft.connection.isValid && !isEnablingNotifications && !isSaving && settings.canSaveEndpoint
+    }
 
     func setBackgroundPush(_ enabled: Bool) {
         if !enabled {
@@ -75,12 +80,20 @@ final class SettingsEditor {
         draft.backgroundNotificationMode = enabled ? .all : .failures
     }
 
-    /// 「完成」：写入草稿；等待通知权限时不保存。
+    /// 「完成」：写入草稿；等待通知权限时不保存。钥匙串写入在后台执行，完成前不能再次保存。
     @discardableResult
-    func save() -> Bool {
-        guard canSave, settings.applySettingsDraft(draft) else { return false }
+    func save() async -> Bool {
+        guard canSave else { return false }
+        isSaving = true
+        defer { isSaving = false }
+        guard await settings.applySettingsDraft(draft) else { return false }
         cancelNotificationEnable()
         return true
+    }
+
+    /// 设置页打开期间钥匙串记录读取完成：用户没改过地址时显示刚读出的配置。
+    func endpointRecordChanged() {
+        settings.refreshSavedConnection(in: &draft)
     }
 
     /// 「取消」/ 下滑关闭：不写入任何项，只停掉等待中的查询。

@@ -25,9 +25,11 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        // 启动时钥匙串不可读的话，打开设置前再读一次，免得显示空白地址。
-                        model.settings.reloadEndpointRecordIfUnavailable()
-                        showSettings = true
+                        // 启动时钥匙串不可读或仍在读取的话，打开设置前再读一次（在后台），免得显示空白地址。
+                        Task {
+                            await model.settings.reloadEndpointRecordIfNeeded()
+                            showSettings = true
+                        }
                     } label: {
                         Label("设置", systemImage: "gearshape")
                     }

@@ -15,7 +15,7 @@ struct EndpointSettingsTests {
             let settings = AppSettings(defaults: defaults)
             let saved = AppSettings.EndpointDraft(endpoint: "https://old.test/hook", backupEndpoint: "",
                                                   authorizationHeader: "Bearer old-test-value")
-            #expect(settings.applyEndpointDraft(saved))
+            #expect(settings.applyEndpointDraftSynchronously(saved))
 
             let observation = ObservationProbe()
             withObservationTracking {
@@ -41,7 +41,7 @@ struct EndpointSettingsTests {
             next.endpoint = " https://new.test/hook\n"
             next.backupEndpoint = " http://nas.local/hook "
             next.authorizationHeader = " Bearer new-test-value "
-            #expect(settings.applyEndpointDraft(next))
+            #expect(settings.applyEndpointDraftSynchronously(next))
             #expect(observation.changed)
             #expect(settings.endpoint == next.endpoint)
             #expect(settings.backupEndpoint == next.backupEndpoint)
@@ -55,20 +55,20 @@ struct EndpointSettingsTests {
             let settings = AppSettings(defaults: defaults)
             let saved = AppSettings.EndpointDraft(endpoint: "https://saved.test/hook", backupEndpoint: "",
                                                   authorizationHeader: "Bearer saved-test-value")
-            #expect(settings.applyEndpointDraft(saved))
+            #expect(settings.applyEndpointDraftSynchronously(saved))
 
             for (primary, backup) in [("http://primary.test/hook", ""),
                                       ("https://primary.test/hook", "http://public.test/hook"),
                                       (" \n", "https://backup.test/hook")] {
                 let invalid = AppSettings.EndpointDraft(endpoint: primary, backupEndpoint: backup,
                                                         authorizationHeader: "Bearer unsaved-test-value")
-                #expect(!settings.applyEndpointDraft(invalid))
+                #expect(!settings.applyEndpointDraftSynchronously(invalid))
                 #expect(settings.endpointDraft == saved)
                 #expect(AppSettings(defaults: defaults).endpointDraft == saved)
             }
 
             let localOnly = AppSettings.EndpointDraft(endpoint: " \n", backupEndpoint: "", authorizationHeader: "")
-            #expect(settings.applyEndpointDraft(localOnly))
+            #expect(settings.applyEndpointDraftSynchronously(localOnly))
             #expect(!settings.hasEndpoint)
             #expect(AppSettings(defaults: defaults).endpointDraft == localOnly)
         }
@@ -82,7 +82,7 @@ struct EndpointSettingsTests {
 
             let saved = AppSettings.EndpointDraft(endpoint: "https://saved.test/hook", backupEndpoint: "",
                                                   authorizationHeader: "")
-            #expect(settings.applyEndpointDraft(saved))
+            #expect(settings.applyEndpointDraftSynchronously(saved))
             settings.setBackgroundPushEnabled(true, with: saved)
             #expect(settings.backgroundPushEnabled)
 
@@ -98,7 +98,7 @@ struct EndpointSettingsTests {
             edited.authorizationHeader = "Bearer new-test-value"
             settings.setBackgroundPushEnabled(true, with: edited)
             #expect(!settings.backgroundPushEnabled)
-            #expect(settings.applyEndpointDraft(edited))
+            #expect(settings.applyEndpointDraftSynchronously(edited))
             #expect(!settings.backgroundPushEnabled)
             settings.setBackgroundPushEnabled(true, with: edited)
             #expect(AppSettings(defaults: defaults).backgroundPushEnabled)

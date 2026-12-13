@@ -279,8 +279,8 @@ struct BackgroundSendNotificationsTests {
                 case .authorization: draft.authorizationHeader = "replacement-auth"
                 default: break
                 }
-                #expect(settings.applyEndpointDraft(draft))
-                return { _ = settings.applyEndpointDraft(original) }
+                #expect(settings.applyEndpointDraftSynchronously(draft))
+                return { _ = settings.applyEndpointDraftSynchronously(original) }
             case .metrics:
                 let metrics = settings.selectedMetrics
                 settings.selectedMetrics = []

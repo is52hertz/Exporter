@@ -15,7 +15,7 @@ nonisolated struct SendAttempt: Codable, Equatable, Sendable {
                 return nil
             case .unconfirmedDelivery?, .interruptedSuccessResponse(_)?:
                 self = .deliveryUnconfirmed
-            case .httpStatus(let code, _)?:
+            case .httpStatus(let code)?:
                 self = .failure(httpStatus: code)
             default:
                 self = .failure(httpStatus: nil)

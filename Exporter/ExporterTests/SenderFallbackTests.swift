@@ -197,7 +197,7 @@ struct SenderFallbackTests {
         do {
             _ = try await fixture.send()
             Issue.record("An HTTP response outside 2xx must fail")
-        } catch SenderError.httpStatus(let actual, _) {
+        } catch SenderError.httpStatus(let actual) {
             #expect(actual == status)
             #expect(fixture.hosts == ["primary.test"])
         } catch {
@@ -213,9 +213,8 @@ struct SenderFallbackTests {
         do {
             _ = try await fixture.send()
             Issue.record("Expected known HTTP status")
-        } catch SenderError.httpStatus(let status, let body) {
+        } catch SenderError.httpStatus(let status) {
             #expect(status == 307)
-            #expect(body == nil)
             #expect(fixture.hosts == ["primary.test"])
         } catch {
             Issue.record("Unexpected error: \(error)")
@@ -243,7 +242,7 @@ struct SenderFallbackTests {
         do {
             _ = try await fixture.send()
             Issue.record("A redirect from backup must fail")
-        } catch SenderError.httpStatus(let status, _) {
+        } catch SenderError.httpStatus(let status) {
             #expect(status == 307)
             #expect(fixture.hosts == ["primary.test", "backup.test"])
         } catch {
@@ -303,7 +302,7 @@ struct SenderFallbackTests {
         }
     }
 
-    @Test func authorizedProductionTaskDeliversResponseBodyAndRevokedTaskCannotStart() async throws {
+    @Test func authorizedProductionTaskCompletesWithoutKeepingTheBodyAndRevokedTaskCannotStart() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [TransportStub.self]
         let session = URLSession(configuration: configuration)
@@ -315,9 +314,11 @@ struct SenderFallbackTests {
         do {
             _ = try await sender.send(Fixture.payload)
             Issue.record("Expected the stub's error response")
-        } catch SenderError.httpStatus(let status, let body) {
+        } catch let error as SenderError {
+            // 响应体照常收完，但不进入错误或文案。
+            guard case .httpStatus(let status) = error else { throw error }
             #expect(status == 400)
-            #expect(body == "stub response")
+            #expect(!error.localizedDescription.contains("stub response"))
         }
 
         authorization.invalidate()
@@ -470,7 +471,7 @@ struct SenderFallbackTests {
                   let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else {
                 return .failure(URLError(.badServerResponse), POSTAttemptSummary())
             }
-            return .response(Data(), response)
+            return .response(response)
         }
     }
 }

@@ -17,6 +17,8 @@ final class BackgroundDelivery {
     private var enabledThisLaunch = Set<HealthMetric>()
     private var registrationWorker: Task<Void, Never>?
     private var registrationsChanged = false
+    /// 保护数据可用 / 应用激活时重试读取钥匙串的通知观察者。
+    nonisolated(unsafe) private var recoveryObservers: [NSObjectProtocol] = []
 
     private lazy var push = BackgroundPush(
         configuration: { [weak self] in
@@ -50,6 +52,24 @@ final class BackgroundDelivery {
         self.health = health
         self.notifications = BackgroundSendNotifications(settings: settings)
         registrations = Set((defaults.stringArray(forKey: registrationKey) ?? []).compactMap(HealthMetric.init(rawValue:)))
+        // 钥匙串记录读不出时，不依赖观察回调或用户操作，在保护数据可用或应用激活时独立重试。
+        // 恢复后由配置跟踪重新计算推送配置，按当时的开关、待复核状态和地址决定是否发送。
+        recoveryObservers = [UIApplication.protectedDataDidBecomeAvailableNotification,
+                             UIApplication.didBecomeActiveNotification].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.retryEndpointRecordIfNeeded() }
+            }
+        }
+    }
+
+    deinit {
+        for observer in recoveryObservers { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    /// 记录读不出时在后台重试读取；读取或保存进行中、记录可用时什么也不做。
+    func retryEndpointRecordIfNeeded() {
+        guard settings.endpointRecordStatus == .unavailable else { return }
+        Task { [settings] in await settings.reloadEndpointRecordIfNeeded() }
     }
 
     func start() {
@@ -57,27 +77,71 @@ final class BackgroundDelivery {
         applySettings()
     }
 
+    /// 发送许可：只有钥匙串记录可用、地址有效时才有配置。
     func currentConfiguration() -> BackgroundPush.Configuration? {
-        // 指标范围待复核时不推送，即使开关的存储值仍为开。
-        // 钥匙串里的地址与鉴权读不出时也不推送（此时地址本就为空，这里显式挡住）。
-        guard settings.backgroundPushEnabled, !settings.backgroundPushNeedsReview,
-              !settings.isEndpointRecordUnavailable else { return nil }
+        // 钥匙串里的地址与鉴权读取中、读不出或旧配置损坏时不推送（此时地址本就为空，这里显式挡住）。
+        guard let metrics = observationScope(), settings.endpointRecordStatus == .available else { return nil }
         let endpoint = settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let backupEndpoint = settings.backupEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard HTTPSender.validatedURL(endpoint) != nil,
               backupEndpoint.isEmpty || HTTPSender.validatedBackupURL(backupEndpoint) != nil else { return nil }
-        let metrics = HealthMetric.registered.filter {
-            settings.selectedMetrics.contains($0) && HealthKitManager.supportsBackgroundPush($0)
-        }
-        guard !metrics.isEmpty else { return nil }
         return .init(metrics: metrics, endpoint: endpoint, backupEndpoint: backupEndpoint,
                      authorizationHeader: settings.authorizationHeader, includeUUID: settings.includeUUID)
     }
 
+    /// 观察范围：与发送许可分开。推送开着、范围已确认时，即使钥匙串暂时读不出也保留唤醒入口，
+    /// 唤醒时不读取健康数据、不发送；记录可用但地址无效时不观察。
+    func observationScope() -> [HealthMetric]? {
+        // 指标范围待复核时不推送，即使开关的存储值仍为开。
+        guard settings.backgroundPushEnabled, !settings.backgroundPushNeedsReview else { return nil }
+        if settings.endpointRecordStatus == .available {
+            let endpoint = settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard HTTPSender.validatedURL(endpoint) != nil else { return nil }
+        }
+        let metrics = HealthMetric.registered.filter {
+            settings.selectedMetrics.contains($0) && HealthKitManager.supportsBackgroundPush($0)
+        }
+        return metrics.isEmpty ? nil : metrics
+    }
+
+    /// 处理一次观察唤醒。isCurrent 判断该观察是否仍有效。
+    /// - 记录可用：交给推送队列，按当前配置发送；
+    /// - 冷启动时仍在后台读取：等读完，再按当时的开关、待复核状态和地址决定（期间关闭推送则不发送）；
+    /// - 读不出或旧配置损坏：立即结束本次回调，不读取健康数据、不发送，只在后台重试读取。
+    func handleWake(isCurrent: @escaping @MainActor () -> Bool, completion: @escaping () -> Void) {
+        refreshSettingsIfNeeded()
+        guard isCurrent() else {
+            completion()
+            return
+        }
+        switch settings.endpointRecordStatus {
+        case .available:
+            push.notify(completion: completion)
+        case .loading:
+            Task { [weak self] in
+                guard let self, await self.settings.reloadEndpointRecordIfNeeded() else {
+                    completion()
+                    return
+                }
+                self.refreshSettingsIfNeeded()
+                guard isCurrent() else {
+                    completion()
+                    return
+                }
+                self.push.notify(completion: completion)
+            }
+        case .unavailable, .legacyCorrupt:
+            retryEndpointRecordIfNeeded()
+            completion()
+        }
+    }
+
     private func applySettings() {
+        var scope: [HealthMetric]?
         let updated = push.trackConfiguration {
             // Reconcile again after the user completes the authorization flow.
             _ = settings.hasRequestedAuthorization
+            scope = observationScope()
             return currentConfiguration()
         } onChange: { [weak self] in
             // Transport permission is already revoked. Refresh after the setting is written.
@@ -88,7 +152,7 @@ final class BackgroundDelivery {
         if configuration != nil, configurationNeedsRefresh || configuration != updated { push.cancel() }
         configuration = updated
         configurationNeedsRefresh = false
-        let desired = Set(updated?.metrics ?? [])
+        let desired = Set(scope ?? [])
         for metric in Set(observers.keys).subtracting(desired) {
             if let query = observers.removeValue(forKey: metric) { health.stopObserving(query) }
         }
@@ -96,14 +160,11 @@ final class BackgroundDelivery {
             observers[metric] = health.observe(metric) { [weak self] query, completion in
                 // A wake can already be queued ahead of the deferred settings refresh. Evaluate
                 // it with the saved replacement, not the revoked snapshot.
-                // 启动时钥匙串不可读（如锁屏）的话，每次唤醒重试读取；仍读不出则不发送。
-                self?.settings.reloadEndpointRecordIfUnavailable()
-                self?.refreshSettingsIfNeeded()
-                guard let self, self.observers[metric] === query else {
+                guard let self else {
                     completion()
                     return
                 }
-                self.push.notify(completion: completion)
+                self.handleWake(isCurrent: { [weak self] in self?.observers[metric] === query }, completion: completion)
             }
         }
 

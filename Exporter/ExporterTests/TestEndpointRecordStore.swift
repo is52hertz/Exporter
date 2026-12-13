@@ -2,36 +2,118 @@ import Foundation
 import Security
 @testable import Exporter
 
-/// 内存版钥匙串，可注入读写失败与读回不一致。
-@MainActor
-final class InMemoryEndpointRecordStore: EndpointRecordStore {
-    var data: Data?
-    var readFailure: OSStatus?
-    var writeFailure: OSStatus?
-    var deleteFailure: OSStatus?
-    /// 非 nil 时 read() 返回该值而不是实际写入的内容，模拟读回不一致。
-    var readbackOverride: Data?
-    private(set) var writeCount = 0
-    private(set) var deleteCount = 0
-
-    func read() throws -> Data? {
-        if let readFailure { throw EndpointRecordStoreError(status: readFailure) }
-        return readbackOverride ?? data
+/// 内存版钥匙串，可注入读写失败、读回不一致和慢读取。
+/// 钥匙串后台队列会调用它，所有状态都加锁。
+nonisolated final class InMemoryEndpointRecordStore: EndpointRecordStore, @unchecked Sendable {
+    private struct State {
+        var records: [String: Data] = [:]
+        var readFailure: OSStatus?
+        var writeFailure: OSStatus?
+        var deleteFailure: OSStatus?
+        var readbackOverride: Data?
+        var readGate: DispatchSemaphore?
+        var synchronousAccess = true
+        var writeCount = 0
+        var deleteCount = 0
+        var readCount = 0
+        var readsWaiting = 0
     }
 
-    func write(_ data: Data) throws {
-        writeCount += 1
-        if let writeFailure { throw EndpointRecordStoreError(status: writeFailure) }
-        self.data = data
+    private let lock = NSLock()
+    private var state = State()
+
+    private func locked<T>(_ body: (inout State) throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&state)
     }
 
-    func delete() throws {
-        deleteCount += 1
-        if let deleteFailure { throw EndpointRecordStoreError(status: deleteFailure) }
-        data = nil
+    /// 按 id 保存的全部记录。
+    var records: [String: Data] {
+        get { locked { $0.records } }
+        set { locked { $0.records = newValue } }
+    }
+    var readFailure: OSStatus? {
+        get { locked { $0.readFailure } }
+        set { locked { $0.readFailure = newValue } }
+    }
+    var writeFailure: OSStatus? {
+        get { locked { $0.writeFailure } }
+        set { locked { $0.writeFailure = newValue } }
+    }
+    var deleteFailure: OSStatus? {
+        get { locked { $0.deleteFailure } }
+        set { locked { $0.deleteFailure = newValue } }
+    }
+    /// 非 nil 时读取已存在的记录返回该值而不是实际写入的内容，模拟读回不一致。
+    var readbackOverride: Data? {
+        get { locked { $0.readbackOverride } }
+        set { locked { $0.readbackOverride = newValue } }
+    }
+    /// 非 nil 时每次读取先等待该信号量（阻塞的是钥匙串后台队列），模拟慢读取。
+    var readGate: DispatchSemaphore? {
+        get { locked { $0.readGate } }
+        set { locked { $0.readGate = newValue } }
+    }
+    /// false 时 AppSettings 走与真实钥匙串相同的后台读取路径。
+    var synchronousAccess: Bool {
+        get { locked { $0.synchronousAccess } }
+        set { locked { $0.synchronousAccess = newValue } }
+    }
+    var writeCount: Int { locked { $0.writeCount } }
+    var deleteCount: Int { locked { $0.deleteCount } }
+    var readCount: Int { locked { $0.readCount } }
+    /// 正卡在 readGate 上的读取数。
+    var readsWaiting: Int { locked { $0.readsWaiting } }
+
+    var supportsSynchronousAccess: Bool { synchronousAccess }
+
+    func read(id: String) throws -> Data? {
+        if let gate = locked({ state -> DispatchSemaphore? in
+            if state.readGate != nil { state.readsWaiting += 1 }
+            return state.readGate
+        }) {
+            gate.wait()
+            locked { $0.readsWaiting -= 1 }
+        }
+        return try locked { state in
+            state.readCount += 1
+            if let failure = state.readFailure { throw EndpointRecordStoreError(status: failure) }
+            guard let data = state.records[id] else { return nil }
+            return state.readbackOverride ?? data
+        }
     }
 
-    /// 记录里的明文字段（只在测试里解码）。
+    func write(_ data: Data, id: String) throws {
+        try locked { state in
+            state.writeCount += 1
+            if let failure = state.writeFailure { throw EndpointRecordStoreError(status: failure) }
+            state.records[id] = data
+        }
+    }
+
+    func delete(id: String) throws {
+        try locked { state in
+            state.deleteCount += 1
+            if let failure = state.deleteFailure { throw EndpointRecordStoreError(status: failure) }
+            state.records[id] = nil
+        }
+    }
+
+    func allIDs() throws -> [String] {
+        try locked { state in
+            if let failure = state.readFailure { throw EndpointRecordStoreError(status: failure) }
+            return Array(state.records.keys)
+        }
+    }
+
+    /// 唯一一条记录（没有或多于一条时为 nil）。
+    var data: Data? {
+        let records = records
+        return records.count == 1 ? records.values.first : nil
+    }
+
+    /// 唯一一条记录里的明文字段（只在测试里解码）。
     var storedFields: [String: String]? {
         guard let data, let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return object.compactMapValues { $0 as? String }

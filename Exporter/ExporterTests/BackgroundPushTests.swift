@@ -82,7 +82,7 @@ struct BackgroundPushTests {
                                                        outcome: .success(sampleCount: 4, destination: .backup))
         fixture.sendError = unconfirmed
             ? SenderError.unconfirmedDelivery
-            : SenderError.httpStatus(500, body: "private server response")
+            : SenderError.httpStatus(500)
         let startedAt = Date()
         await fixture.notify()?.value
         #expect(fixture.events == ["fetch", "send", "attempt", "report", "complete"])
@@ -232,7 +232,7 @@ struct BackgroundPushTests {
             if switchAddress {
                 var draft = fixture.settings.endpointDraft
                 draft.backupEndpoint = "https://replacement.example.test/health"
-                #expect(fixture.settings.applyEndpointDraft(draft))
+                #expect(fixture.settings.applyEndpointDraftSynchronously(draft))
             } else {
                 fixture.settings.backgroundPushEnabled = false
             }
@@ -278,7 +278,7 @@ struct BackgroundPushTests {
             draft.endpoint = "https://example.test/health"
             draft.backupEndpoint = "https://saved.example.test/health"
             draft.authorizationHeader = "Bearer saved-fixture"
-            #expect(settings.applyEndpointDraft(draft))
+            #expect(settings.applyEndpointDraftSynchronously(draft))
             settings.backgroundPushEnabled = true
             // Same synchronous invalidation hook as production, but intentionally never call
             // the deferred refresh/cancel. This exercises the gap it cannot guard by itself.
@@ -297,7 +297,7 @@ struct BackgroundPushTests {
                 let evidence = POSTAttemptSummary(metricsReports: [.init(transactions: [.init(fetchType: .networkLoad)])])
                 return .failure(URLError(.cannotConnectToHost), evidence)
             }
-            return .response(Data(), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            return .response(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         }
 
         init() throws {

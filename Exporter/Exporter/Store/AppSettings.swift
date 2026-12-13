@@ -3,8 +3,8 @@
 //  Exporter
 //
 //  用户可配置项：API endpoint、可选鉴权 header、同步模式、所选指标与日期段。
-//  地址与鉴权头作为一条绑定记录存放在本机钥匙串（见 EndpointRecordStore）；
-//  其余偏好（所选指标等）持久化到 UserDefaults。
+//  地址与鉴权头作为一条绑定记录存放在本机钥匙串（见 EndpointRecordStore），
+//  UserDefaults 只保存非敏感的「当前生效记录 id」；其余偏好（所选指标等）持久化到 UserDefaults。
 //
 
 import Foundation
@@ -14,6 +14,7 @@ import Foundation
 final class AppSettings {
     private let defaults: UserDefaults
     private let endpointStore: any EndpointRecordStore
+    private let endpointVault: EndpointRecordVault
 
     /// 设置页编辑值的副本；地址校验时去掉首尾空白，持久化时保留原始输入。
     nonisolated struct EndpointDraft: Equatable, Sendable {
@@ -31,63 +32,197 @@ final class AppSettings {
             guard !hasPrimary || hasValidPrimaryEndpoint else { return false }
             return trimmedBackupEndpoint.isEmpty || (hasPrimary && validatedBackupURL != nil)
         }
+
+        static let empty = EndpointDraft(endpoint: "", backupEndpoint: "", authorizationHeader: "")
     }
 
     /// 三个字段共用一个观察及持久化快照，编辑副本不会通知发送方。
-    /// 只有钥匙串写入并读回核对成功后才替换，内存值与已保存记录始终一致。
+    /// 只有钥匙串写入并读回核对成功、生效 id 切换之后才替换，内存值与生效记录始终一致。
     private(set) var endpointDraft: EndpointDraft
 
-    /// 钥匙串记录是否可读。
+    /// 钥匙串记录状态；只有 available 时才允许手动或后台发送。
     enum EndpointRecordStatus: Equatable {
+        /// 启动时正在后台读取钥匙串，读完之前不发送。
+        case loading
         case available
-        /// 已配置（或旧配置待迁移）但读不出，如锁屏时 errSecInteractionNotAllowed。
+        /// 已配置但读不出（锁屏时 errSecInteractionNotAllowed、记录缺失或损坏、未知版本），或旧配置迁移未完成。
         /// 此时手动与后台发送都停止，不退回无鉴权发送，也不拿旧值与新值拼凑地址。
         case unavailable
+        /// 旧版本的明文配置格式不对：原值保留，不拼装、不迁移，等用户在设置中重新填写。
+        case legacyCorrupt
     }
 
     private(set) var endpointRecordStatus: EndpointRecordStatus
-    /// 最近一次保存地址与鉴权是否因钥匙串失败而未生效。
+    /// 最近一次保存地址与鉴权是否因钥匙串失败而未生效（原生效记录不受影响）。
     private(set) var endpointSaveFailed = false
+    /// 正在写入并核对新记录；期间不能再次保存，也不重新读取。
+    private(set) var isSavingEndpoint = false
+    /// 每次切换生效 id 加一。读取结果只在期间没有新的提交时才采用，延迟完成的读取不会覆盖后来的保存。
+    @ObservationIgnored private var endpointCommitGeneration = 0
+    @ObservationIgnored private var endpointLoadTask: Task<Bool, Never>?
+    /// 每次关闭推送加一。保存期间用户关闭了推送，保存完成后不会按旧草稿重新开启。
+    @ObservationIgnored private var backgroundPushDisableGeneration = 0
 
-    var isEndpointRecordUnavailable: Bool { endpointRecordStatus == .unavailable }
+    var isEndpointRecordUnavailable: Bool { endpointRecordStatus != .available }
+    /// 读取或保存进行中时不能「完成」，避免与后台的钥匙串操作交错。
+    var canSaveEndpoint: Bool { endpointRecordStatus != .loading && !isSavingEndpoint }
 
     static let endpointRecordUnavailableMessage =
         "无法读取钥匙串中保存的地址和鉴权信息（设备锁定时可能读不到），已停止发送。请解锁后重试；若仍失败，请在设置中重新填写。"
+    static let endpointRecordLoadingMessage = "正在读取钥匙串中保存的地址和鉴权信息，请稍后再试。"
+    static let legacyEndpointCorruptMessage =
+        "旧版本保存的地址配置已损坏，无法自动迁移，已停止发送。请在设置中重新填写地址和 Authorization 头。"
+
+    /// 不能发送时给用户看的原因；可用时为 nil。
+    var endpointRecordMessage: String? {
+        switch endpointRecordStatus {
+        case .available: nil
+        case .loading: Self.endpointRecordLoadingMessage
+        case .unavailable: Self.endpointRecordUnavailableMessage
+        case .legacyCorrupt: Self.legacyEndpointCorruptMessage
+        }
+    }
 
     @discardableResult
-    func applyEndpointDraft(_ draft: EndpointDraft) -> Bool {
+    func applyEndpointDraft(_ draft: EndpointDraft) async -> Bool {
         guard draft.isValid else { return false }
         // 未改动时不写入：记录暂时不可读时，空草稿也不能覆盖钥匙串里的原配置。
-        return draft == endpointDraft || storeEndpointDraft(draft)
+        guard draft != endpointDraft else { return true }
+        return await storeEndpointDraft(draft)
     }
 
     func canEnableBackgroundPush(with draft: EndpointDraft) -> Bool {
-        draft == endpointDraft && draft.hasValidPrimaryEndpoint && draft.isValid
+        endpointRecordStatus == .available && draft == endpointDraft && draft.hasValidPrimaryEndpoint && draft.isValid
     }
 
-    /// 记录不可读时重试读取（及未完成的迁移）；成功后恢复发送。返回记录当前是否可用。
+    /// 记录不可读时在后台重试读取（及未完成的迁移）；启动读取未完成时等它结束。返回记录当前是否可用。
+    /// 保存进行中不重新读取；旧配置损坏需要用户重新填写，也不重试。
     @discardableResult
-    func reloadEndpointRecordIfUnavailable() -> Bool {
-        guard endpointRecordStatus == .unavailable else { return true }
-        let (draft, status) = Self.loadEndpointDraft(from: defaults, store: endpointStore)
-        guard status == .available else { return false }
-        endpointDraft = draft
-        endpointRecordStatus = .available
+    func reloadEndpointRecordIfNeeded() async -> Bool {
+        if let endpointLoadTask { return await endpointLoadTask.value }
+        guard endpointRecordStatus == .unavailable, !isSavingEndpoint else { return endpointRecordStatus == .available }
+        return await startEndpointLoad().value
+    }
+
+    /// 写入独立的候选项并读回核对，成功后才切换生效 id；任何一步失败，原生效记录保持完整且继续使用。
+    private func storeEndpointDraft(_ draft: EndpointDraft) async -> Bool {
+        guard !isSavingEndpoint else { return false }
+        isSavingEndpoint = true
+        defer { isSavingEndpoint = false }
+        // 启动读取的清理与本次写入不能交错：先等读取结束。
+        if let endpointLoadTask { _ = await endpointLoadTask.value }
+        guard draft != endpointDraft else { return true }
+        var id = ""
+        if draft != .empty {
+            guard let written = await endpointVault.writeCandidate(draft) else {
+                endpointSaveFailed = true
+                return false
+            }
+            id = written
+        }
+        commitEndpointRecord(id: id, draft: draft)
+        // 切换之后才删除被替换的旧项；删除失败只会留下不再被读取的残留，下次启动时清理。
+        await endpointVault.removeAll(except: id.isEmpty ? nil : id)
         return true
     }
 
+    /// 只用于支持同步访问的存储（测试用内存实现）；钥匙串存储必须走 applyEndpointDraft。
     @discardableResult
-    private func storeEndpointDraft(_ draft: EndpointDraft) -> Bool {
-        guard Self.persistEndpointDraft(draft, in: defaults, store: endpointStore) else {
-            endpointSaveFailed = true
+    func applyEndpointDraftSynchronously(_ draft: EndpointDraft) -> Bool {
+        guard draft.isValid else { return false }
+        return storeEndpointDraftSynchronously(draft)
+    }
+
+    @discardableResult
+    private func storeEndpointDraftSynchronously(_ draft: EndpointDraft) -> Bool {
+        guard draft != endpointDraft else { return true }
+        guard endpointStore.supportsSynchronousAccess, !isSavingEndpoint, endpointLoadTask == nil else {
+            assertionFailure("钥匙串读写不能在主线程同步执行")
             return false
         }
+        var id = ""
+        if draft != .empty {
+            guard let written = EndpointRecordVault.performWriteCandidate(store: endpointStore, draft: draft) else {
+                endpointSaveFailed = true
+                return false
+            }
+            id = written
+        }
+        commitEndpointRecord(id: id, draft: draft)
+        EndpointRecordVault.performRemoveAll(store: endpointStore, except: id.isEmpty ? nil : id)
+        return true
+    }
+
+    /// 切换生效 id（"" 表示已确认的空配置）。这是唯一让新记录生效的一步，之后才清理旧明文值。
+    private func commitEndpointRecord(id: String, draft: EndpointDraft) {
+        defaults.set(id, forKey: Keys.activeEndpointRecordID)
+        Self.removeLegacyEndpointKeys(in: defaults)
+        endpointCommitGeneration += 1
         endpointSaveFailed = false
         let changed = draft != endpointDraft
         endpointDraft = draft
         endpointRecordStatus = .available
         if changed { resetBackgroundNotificationStreak() }
-        return true
+    }
+
+    @discardableResult
+    private func startEndpointLoad() -> Task<Bool, Never> {
+        let generation = endpointCommitGeneration
+        let pointer = activeEndpointRecordPointer()
+        let legacy = Self.legacyEndpointConfiguration(in: defaults)
+        let vault = endpointVault
+        let task = Task { [weak self] () -> Bool in
+            let outcome: EndpointRecordLoadOutcome
+            if let activeID = pointer {
+                outcome = await vault.load(activeID: activeID, legacy: legacy)
+            } else {
+                // 生效 id 不是字符串（存储值损坏）：无法确认生效记录，停止发送。
+                outcome = .unavailable
+            }
+            guard let self else { return false }
+            return self.finishEndpointLoad(outcome, generation: generation)
+        }
+        endpointLoadTask = task
+        return task
+    }
+
+    /// 外层 nil：生效 id 的存储值损坏；内层 nil：从未提交过。
+    private func activeEndpointRecordPointer() -> String?? {
+        guard let stored = defaults.object(forKey: Keys.activeEndpointRecordID) else { return .some(nil) }
+        guard let id = stored as? String else { return nil }
+        return .some(id)
+    }
+
+    @discardableResult
+    private func finishEndpointLoad(_ outcome: EndpointRecordLoadOutcome, generation: Int) -> Bool {
+        endpointLoadTask = nil
+        // 读取期间已经保存了新配置：结果作废，以新配置为准（未切换的迁移候选项会在下次清理时删除）。
+        guard generation == endpointCommitGeneration else { return endpointRecordStatus == .available }
+        // 已提交过：残留的旧明文值（清理中途被中断）不再读取，直接删除；生效记录读不出时也不拿它们重新迁移。
+        if defaults.object(forKey: Keys.activeEndpointRecordID) != nil { Self.removeLegacyEndpointKeys(in: defaults) }
+        switch outcome {
+        case .loaded(let draft):
+            endpointDraft = draft
+            endpointRecordStatus = .available
+        case .migrated(let draft, let id):
+            // 先切换生效 id，再删除旧值：中途被杀也不会再从旧值迁移。
+            defaults.set(id, forKey: Keys.activeEndpointRecordID)
+            Self.removeLegacyEndpointKeys(in: defaults)
+            endpointDraft = draft
+            endpointRecordStatus = .available
+        case .migratedEmpty:
+            defaults.set("", forKey: Keys.activeEndpointRecordID)
+            Self.removeLegacyEndpointKeys(in: defaults)
+            endpointDraft = .empty
+            endpointRecordStatus = .available
+        case .unavailable:
+            endpointDraft = .empty
+            endpointRecordStatus = .unavailable
+        case .legacyCorrupt:
+            endpointDraft = .empty
+            endpointRecordStatus = .legacyCorrupt
+        }
+        return endpointRecordStatus == .available
     }
 
     func setBackgroundPushEnabled(_ enabled: Bool, with draft: EndpointDraft) {
@@ -102,6 +237,9 @@ final class AppSettings {
         var connection: EndpointDraft
         /// 本次设置中由关到开的推送；只在「完成」时随地址一起确认。
         fileprivate(set) var enablesBackgroundPush = false
+        /// 打开设置页时的已保存地址。草稿地址与它相同表示用户没改，「完成」时不写钥匙串，
+        /// 即使期间记录从不可读恢复了，也不会用打开时的空白覆盖已恢复的配置。
+        fileprivate(set) var savedConnection: EndpointDraft?
         var backgroundNotificationMode: BackgroundNotificationMode
         var largeExportThresholdDays: Int
         var includeUUID: Bool
@@ -111,8 +249,17 @@ final class AppSettings {
     }
 
     func makeSettingsDraft() -> SettingsDraft {
-        SettingsDraft(connection: endpointDraft, backgroundNotificationMode: backgroundNotificationMode,
-                      largeExportThresholdDays: largeExportThresholdDays, includeUUID: includeUUID)
+        var draft = SettingsDraft(connection: endpointDraft, backgroundNotificationMode: backgroundNotificationMode,
+                                  largeExportThresholdDays: largeExportThresholdDays, includeUUID: includeUUID)
+        draft.savedConnection = endpointDraft
+        return draft
+    }
+
+    /// 设置页打开期间记录读取完成：用户没改过地址时换成刚读出的配置，改过则保留用户输入。
+    func refreshSavedConnection(in draft: inout SettingsDraft) {
+        guard draft.savedConnection != endpointDraft, draft.connection == draft.savedConnection else { return }
+        draft.connection = endpointDraft
+        draft.savedConnection = endpointDraft
     }
 
     /// 草稿点「完成」后推送是否开启，供设置页显示开关及通知选项。
@@ -133,24 +280,32 @@ final class AppSettings {
 
     /// 「完成」：先保存地址，再按草稿写入其余项；推送只在本次草稿要求开启时才打开。
     @discardableResult
-    func applySettingsDraft(_ draft: SettingsDraft) -> Bool {
+    func applySettingsDraft(_ draft: SettingsDraft) async -> Bool {
+        let disableGeneration = backgroundPushDisableGeneration
         // 地址与鉴权写入钥匙串并读回核对；失败时其余项不写入，推送也不会开启。
-        guard applyEndpointDraft(draft.connection) else { return false }
+        if draft.connection != draft.savedConnection {
+            guard await applyEndpointDraft(draft.connection) else { return false }
+        } else {
+            guard draft.connection.isValid, canSaveEndpoint else { return false }
+        }
         largeExportThresholdDays = min(max(draft.largeExportThresholdDays, Self.largeExportThresholdRange.lowerBound),
                                        Self.largeExportThresholdRange.upperBound)
         includeUUID = draft.includeUUID
         backgroundNotificationMode = draft.backgroundNotificationMode
-        if draft.enablesBackgroundPush { setBackgroundPushEnabled(true, with: draft.connection) }
+        // 保存期间关闭过推送：以关闭为准，不按旧草稿重新开启。
+        if draft.enablesBackgroundPush, disableGeneration == backgroundPushDisableGeneration {
+            setBackgroundPushEnabled(true, with: draft.connection)
+        }
         return true
     }
 
-    // 兼容既有读写方；设置页通过 applyEndpointDraft 一次替换整组配置。
+    // 兼容既有读写方（仅测试用的同步存储）；设置页通过 applySettingsDraft 一次替换整组配置。
     var endpoint: String {
         get { endpointDraft.endpoint }
         set {
             var draft = endpointDraft
             draft.endpoint = newValue
-            if draft != endpointDraft { storeEndpointDraft(draft) }
+            storeEndpointDraftSynchronously(draft)
         }
     }
 
@@ -159,7 +314,7 @@ final class AppSettings {
         set {
             var draft = endpointDraft
             draft.backupEndpoint = newValue
-            if draft != endpointDraft { storeEndpointDraft(draft) }
+            storeEndpointDraftSynchronously(draft)
         }
     }
 
@@ -184,7 +339,7 @@ final class AppSettings {
         set {
             var draft = endpointDraft
             draft.authorizationHeader = newValue
-            if draft != endpointDraft { storeEndpointDraft(draft) }
+            storeEndpointDraftSynchronously(draft)
         }
     }
 
@@ -196,6 +351,7 @@ final class AppSettings {
                 // 用户重新开启即视为已复核指标选择。
                 backgroundPushNeedsReview = false
             } else {
+                backgroundPushDisableGeneration += 1
                 resetBackgroundNotificationStreak()
             }
             defaults.set(backgroundPushEnabled, forKey: Keys.backgroundPushEnabled)
@@ -318,9 +474,9 @@ final class AppSettings {
         didSet { defaults.set(hasRequestedAuthorization, forKey: Keys.hasRequestedAuth) }
     }
 
-    /// 已配置主地址；记录暂时不可读也算已配置，这样发送入口会报出读取失败而不是「未配置」。
+    /// 已配置主地址；记录读取中、暂时不可读或旧配置损坏也算已配置，这样发送入口会报出原因而不是「未配置」。
     var hasEndpoint: Bool {
-        endpointRecordStatus == .unavailable || !endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        endpointRecordStatus != .available || !endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     convenience init() {
@@ -330,7 +486,9 @@ final class AppSettings {
     init(defaults: UserDefaults, endpointStore: any EndpointRecordStore) {
         self.defaults = defaults
         self.endpointStore = endpointStore
-        (self.endpointDraft, self.endpointRecordStatus) = Self.loadEndpointDraft(from: defaults, store: endpointStore)
+        self.endpointVault = EndpointRecordVault(store: endpointStore)
+        self.endpointDraft = .empty
+        self.endpointRecordStatus = .loading
         self.lastSendReceipt = defaults.data(forKey: Keys.lastSendReceipt).flatMap {
             try? JSONDecoder().decode(SendReceipt.self, from: $0)
         }
@@ -378,6 +536,19 @@ final class AppSettings {
         } ?? 3
         self.includeUUID = defaults.object(forKey: Keys.includeUUID) as? Bool ?? false
         self.hasRequestedAuthorization = defaults.bool(forKey: Keys.hasRequestedAuth)
+
+        if endpointStore.supportsSynchronousAccess {
+            // 测试用内存存储：同步读完，构造后即可用。
+            var outcome = EndpointRecordLoadOutcome.unavailable
+            if let activeID = activeEndpointRecordPointer() {
+                outcome = EndpointRecordVault.performLoadAndCleanup(store: endpointStore, activeID: activeID,
+                                                                    legacy: Self.legacyEndpointConfiguration(in: defaults))
+            }
+            finishEndpointLoad(outcome, generation: endpointCommitGeneration)
+        } else {
+            // 钥匙串在后台串行队列读取，不阻塞启动；读完之前状态为 loading，不发送。
+            startEndpointLoad()
+        }
     }
 
     /// 读取所选指标：
@@ -406,85 +577,23 @@ final class AppSettings {
         return revisions
     }
 
-    /// 钥匙串记录格式：一个 JSON 值同时包含主地址、备用地址与鉴权头，三者不会分开写入或读出。
-    nonisolated private struct EndpointRecord: Codable, Equatable {
-        var version = 1
-        var endpoint: String
-        var backupEndpoint: String
-        var authorizationHeader: String
-
-        init(_ draft: EndpointDraft) {
-            endpoint = draft.endpoint
-            backupEndpoint = draft.backupEndpoint
-            authorizationHeader = draft.authorizationHeader
+    /// 旧版本写在 UserDefaults 里的明文配置：先是三个独立键，后来是一份字典快照。
+    /// 只在从未提交过钥匙串记录（没有生效 id）时使用。
+    private static func legacyEndpointConfiguration(in defaults: UserDefaults) -> LegacyEndpointConfiguration {
+        if let stored = defaults.object(forKey: Keys.endpointConfiguration) {
+            // 有字典快照就只认字典；格式不对时保留原值并提示，不退回拼装更早的独立键。
+            guard let dictionary = stored as? [String: Any],
+                  let endpoint = dictionary[Keys.endpoint] as? String,
+                  let backup = dictionary[Keys.backupEndpoint] as? String,
+                  let header = dictionary[Keys.authHeader] as? String else { return .corrupt }
+            return .valid(EndpointDraft(endpoint: endpoint, backupEndpoint: backup, authorizationHeader: header))
         }
-
-        var draft: EndpointDraft {
-            EndpointDraft(endpoint: endpoint, backupEndpoint: backupEndpoint, authorizationHeader: authorizationHeader)
-        }
-    }
-
-    private static let emptyEndpointDraft = EndpointDraft(endpoint: "", backupEndpoint: "", authorizationHeader: "")
-
-    private static func loadEndpointDraft(from defaults: UserDefaults,
-                                          store: any EndpointRecordStore) -> (EndpointDraft, EndpointRecordStatus) {
-        let hasRecord = defaults.bool(forKey: Keys.endpointRecordInKeychain)
-        if let legacy = legacyEndpointDraft(in: defaults), !(legacy == emptyEndpointDraft && hasRecord) {
-            // 迁移：写入钥匙串并读回核对后才删除旧偏好；中途失败则保留旧值，下次启动（或重试）再迁移。
-            // 迁移未完成期间不使用旧值发送。
-            guard persistEndpointDraft(legacy, in: defaults, store: store) else { return (emptyEndpointDraft, .unavailable) }
-            return (legacy, .available)
-        }
-        removeLegacyEndpointKeys(in: defaults)  // 只剩空的或损坏的旧值，不能覆盖已保存记录
-        guard hasRecord else {
-            // 新安装或已清空：钥匙串项会在卸载后保留，删掉以免重装后旧凭据复活。
-            try? store.delete()
-            return (emptyEndpointDraft, .available)
-        }
-        guard let data = try? store.read(), let record = try? JSONDecoder().decode(EndpointRecord.self, from: data) else {
-            // 读取失败、记录缺失或损坏：都按已配置但不可用处理，停止发送。
-            return (emptyEndpointDraft, .unavailable)
-        }
-        return (record.draft, .available)
-    }
-
-    /// 旧版本写在 UserDefaults 里的配置：先是三个独立键，后来是一份字典快照。
-    private static func legacyEndpointDraft(in defaults: UserDefaults) -> EndpointDraft? {
-        if let stored = defaults.dictionary(forKey: Keys.endpointConfiguration),
-           let endpoint = stored[Keys.endpoint] as? String,
-           let backup = stored[Keys.backupEndpoint] as? String,
-           let header = stored[Keys.authHeader] as? String {
-            return EndpointDraft(endpoint: endpoint, backupEndpoint: backup, authorizationHeader: header)
-        }
-        let endpoint = defaults.string(forKey: Keys.endpoint)
-        let backup = defaults.string(forKey: Keys.backupEndpoint)
-        let header = defaults.string(forKey: Keys.authHeader)
-        let hasLegacy = endpoint != nil || backup != nil || header != nil
-            || defaults.object(forKey: Keys.endpointConfiguration) != nil
-        guard hasLegacy else { return nil }
-        return EndpointDraft(endpoint: endpoint ?? "", backupEndpoint: backup ?? "", authorizationHeader: header ?? "")
-    }
-
-    /// 保存成功（含读回核对）才返回 true；之后才清理旧偏好。
-    private static func persistEndpointDraft(_ draft: EndpointDraft, in defaults: UserDefaults,
-                                             store: any EndpointRecordStore) -> Bool {
-        if draft == emptyEndpointDraft {
-            // 先撤销「已配置」标记：即使删除失败，下次启动也会按未配置处理并再次删除残留项。
-            defaults.removeObject(forKey: Keys.endpointRecordInKeychain)
-            try? store.delete()
-        } else {
-            do {
-                let record = EndpointRecord(draft)
-                try store.write(JSONEncoder().encode(record))
-                guard let data = try store.read(),
-                      try JSONDecoder().decode(EndpointRecord.self, from: data) == record else { return false }
-            } catch {
-                return false
-            }
-            defaults.set(true, forKey: Keys.endpointRecordInKeychain)
-        }
-        removeLegacyEndpointKeys(in: defaults)
-        return true
+        // 更早的版本逐项保存，未填写的项可以不存在（如只填了主地址）；存在但不是字符串则视为损坏。
+        let values = [Keys.endpoint, Keys.backupEndpoint, Keys.authHeader].map { defaults.object(forKey: $0) }
+        guard values.contains(where: { $0 != nil }) else { return .none }
+        guard values.allSatisfy({ $0 == nil || $0 is String }) else { return .corrupt }
+        let strings = values.map { $0 as? String ?? "" }
+        return .valid(EndpointDraft(endpoint: strings[0], backupEndpoint: strings[1], authorizationHeader: strings[2]))
     }
 
     private static func removeLegacyEndpointKeys(in defaults: UserDefaults) {
@@ -494,8 +603,8 @@ final class AppSettings {
     }
 
     private enum Keys {
-        /// 只表示「钥匙串里有一条已保存的记录」，不含地址或凭据。
-        static let endpointRecordInKeychain = "settings.endpointRecordInKeychain.v1"
+        /// 当前生效的钥匙串记录 id，不含地址或凭据。不存在：从未提交（可迁移旧值）；""：已确认的空配置。
+        static let activeEndpointRecordID = "settings.activeEndpointRecordID.v1"
         // 以下四个是旧版本的明文键，仅用于迁移与清理。
         static let endpointConfiguration = "settings.endpointConfiguration"
         static let endpoint = "settings.endpoint"
