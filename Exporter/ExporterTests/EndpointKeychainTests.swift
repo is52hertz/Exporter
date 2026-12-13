@@ -702,8 +702,7 @@ struct EndpointKeychainTests {
 
             // 关闭 A，完成另一次导出并打开 B。
             model.showPreview = false
-            let fileB = FileManager.default.temporaryDirectory.appendingPathComponent("EndpointKeychainTests-B-\(UUID()).json")
-            try Data("{\"b\":1}".utf8).write(to: fileB, options: .atomic)
+            let fileB = try ExportFileStore.makeTestExportFile(Data("{\"b\":1}".utf8), tag: "EndpointKeychainTests-B")
             defer { try? FileManager.default.removeItem(at: fileB) }
             model.exportFileURL = fileB
             model.sampleCount = 2
@@ -1059,8 +1058,7 @@ struct EndpointKeychainTests {
         let model: ExportModel
 
         init(settings: AppSettings, sender: any ExportFileSender) throws {
-            fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("EndpointKeychainTests-\(UUID()).json")
-            try Data("{}".utf8).write(to: fileURL, options: .atomic)
+            fileURL = try ExportFileStore.makeTestExportFile(tag: "EndpointKeychainTests")
             model = ExportModel(settings: settings, health: HealthKitManager(), manualSender: sender)
             model.exportFileURL = fileURL
             model.sampleCount = 1

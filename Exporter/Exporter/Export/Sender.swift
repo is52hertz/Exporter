@@ -134,14 +134,19 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
     let authorizationHeader: String?
     let session: URLSession
     private let startAuthorization: POSTStartAuthorization?
+    /// 每次要向某一处发起 POST 前调用（主地址、回退时的备用地址），用来记下实际最后尝试的是哪一处。
+    /// 只报角色，不改变路由、回退或错误分类。
+    private let attemptObserver: (@Sendable (SendReceipt.Destination) -> Void)?
 
     init(endpoint: String, backupEndpoint: String = "", authorizationHeader: String?,
-         session: URLSession = HTTPSender.secureSession, startAuthorization: POSTStartAuthorization? = nil) {
+         session: URLSession = HTTPSender.secureSession, startAuthorization: POSTStartAuthorization? = nil,
+         attemptObserver: (@Sendable (SendReceipt.Destination) -> Void)? = nil) {
         self.endpoint = endpoint
         self.backupEndpoint = backupEndpoint
         self.authorizationHeader = authorizationHeader
         self.session = session
         self.startAuthorization = startAuthorization
+        self.attemptObserver = attemptObserver
     }
 
     /// 保留手动与后台的共享会话和各自的时限。
@@ -248,6 +253,7 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
             backupURL = validated
         }
 
+        attemptObserver?(.primary)
         let primaryOutcome = await attempt(request(for: primary, body: body, shortIdleTimeout: backupURL != nil), body, session)
         if let backupURL, !Task.isCancelled,
            case .failure(let error, let evidence) = primaryOutcome,
@@ -260,6 +266,7 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
                 backupSession = session
             }
             try Task.checkCancellation()
+            attemptObserver?(.backup)
             let backupOutcome = await attempt(request(for: backupURL, body: body), body, backupSession)
             return try Self.finish(backupOutcome, at: backupURL, destination: .backup)
         }

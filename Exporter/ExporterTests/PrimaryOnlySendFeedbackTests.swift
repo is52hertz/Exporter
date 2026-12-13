@@ -14,7 +14,9 @@ struct PrimaryOnlySendFeedbackTests {
         let previous = SendReceipt(destination: .primary, host: "receiver.example.test")
             .dated(at: Date(timeIntervalSince1970: 100))
         settings.lastSendReceipt = previous
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).json")
+        // 手动上传只接受导出目录里名字合法的文件。
+        let file = try ExportFileStore.live.prepareDirectory()
+            .appendingPathComponent("HealthExport-PrimaryOnly-\(UUID().uuidString).json")
         defer {
             try? FileManager.default.removeItem(at: file)
             defaults.removePersistentDomain(forName: suite)

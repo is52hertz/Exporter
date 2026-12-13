@@ -226,20 +226,12 @@ struct ContentView: View {
             Task { await model.reopenRecoverableExport() }
         } label: {
             VStack(alignment: .leading, spacing: 2) {
-                // 未确认送达可能已被接收端收到，不能说成「失败」，免得用户回来误以为没发出而重发。
-                switch kept.outcome {
-                case .failure:
-                    Label("上次发送失败的文件", systemImage: "doc.badge.clock")
-                case .deliveryUnconfirmed:
-                    Label("上次未确认送达的文件", systemImage: "doc.badge.clock")
-                }
+                // 只要这份文件曾经结果未确认，就一直按「未确认送达」提醒（不被之后的明确失败覆盖）：
+                // 接收端可能已经收到，不能说成「失败」，免得用户误以为没发出而重发。
+                Label(RecoveryCopy.homeTitle(kept), systemImage: "doc.badge.clock")
                 Group {
-                    if let host = kept.destinationHost {
-                        Text("\(kept.sampleCount) 条样本 · 原发送地址 \(host)")
-                    } else {
-                        Text("\(kept.sampleCount) 条样本")
-                    }
-                    Text("保留到 \(Self.sendDateFormatter.string(from: kept.expiresAt))")
+                    Text(verbatim: RecoveryCopy.homeSubtitle(kept))
+                    Text(verbatim: RecoveryCopy.keptUntil(Self.sendDateFormatter.string(from: kept.expiresAt)))
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)

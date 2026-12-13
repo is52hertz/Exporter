@@ -165,3 +165,14 @@ extension AppSettings {
         self.init(defaults: defaults, endpointStore: TestEndpointStores.store(for: defaults))
     }
 }
+
+extension ExportFileStore {
+    /// 测试用：在导出目录里写一份名字合法的导出文件（手动上传只接受导出目录里名字合法的普通文件）。
+    static func makeTestExportFile(_ data: Data = Data("{}".utf8), in store: ExportFileStore = .live,
+                                   tag: String = "test") throws -> URL {
+        let directory = try store.prepareDirectory()
+        let url = directory.appendingPathComponent("HealthExport-\(tag)-\(UUID().uuidString).json")
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+}

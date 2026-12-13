@@ -16,6 +16,8 @@ final class ExportModel {
     let settings: AppSettings
     let health: HealthKitManager
     private let manualSender: (any ExportFileSender)?
+    /// 仅供测试：按本次发送用的设置构造手动发送（用来确认重发总是用当前设置）。
+    private let manualSenderFactory: (@Sendable (ManualSendTarget) -> any ExportFileSender)?
     /// 导出文件的专用目录（明确的文件保护；启动清理）。
     let files: ExportFileStore
 
@@ -56,9 +58,13 @@ final class ExportModel {
                     }
                 }
                 clearManualSendFeedback()
+                pendingAddressChange = nil
             }
         }
     }
+
+    /// 重发保留的文件时地址与原发送时不同：等用户确认（预览里弹出确认框）。
+    var pendingAddressChange: SendAddressChange?
 
     // 预览反馈只属于当前手动发送，不从首页保存的收据恢复。
     private(set) var isSending = false
@@ -76,6 +82,8 @@ final class ExportModel {
 
         let id: UUID
         let result: Result
+        /// 已为当前这份文件写下有效的待恢复标记（只有这时才说「文件已保留」）。
+        var fileKept = false
     }
 
     // 授权
@@ -124,10 +132,12 @@ final class ExportModel {
     }
 
     init(settings: AppSettings, health: HealthKitManager, manualSender: (any ExportFileSender)? = nil,
-         files: ExportFileStore = .live) {
+         files: ExportFileStore = .live,
+         manualSenderFactory: (@Sendable (ManualSendTarget) -> any ExportFileSender)? = nil) {
         self.settings = settings
         self.health = health
         self.manualSender = manualSender
+        self.manualSenderFactory = manualSenderFactory
         self.files = files
     }
 
@@ -672,13 +682,14 @@ final class ExportModel {
                                                           includeUUID: snapshot.includeUUID,
                                                           profile: profile,
                                                           replacing: nil,
-                                                          directory: files.directory,
+                                                          files: files,
                                                           afterChunk: afterArtifactChunk)
             guard !Task.isCancelled else {
                 try? FileManager.default.removeItem(at: artifact.fileURL)
                 return noteReadingCancelled()
             }
-            if let previousURL = exportFileURL, previousURL != artifact.fileURL, !isFileInUse(previousURL) {
+            if let previousURL = exportFileURL, previousURL != artifact.fileURL, files.isExportFile(previousURL),
+               !isFileInUse(previousURL) {
                 try? FileManager.default.removeItem(at: previousURL)
             }
             // 写盘成功，此刻才提交 anchor / lastSyncDate（仅全量增量）。
@@ -735,7 +746,7 @@ final class ExportModel {
                                                     includeUUID: Bool,
                                                     profile: ExportProfile?,
                                                     replacing previousURL: URL?,
-                                                    directory: URL = ExportFileStore.live.directory,
+                                                    files: ExportFileStore = .live,
                                                     exportedAt: Date = Date(),
                                                     afterChunk: (@Sendable (URL) throws -> Void)? = nil) async throws -> ExportArtifact {
         let work = Task.detached(priority: .userInitiated) {
@@ -748,8 +759,9 @@ final class ExportModel {
             // 写失败时上一份可分享的文件仍在。
             let stamp = Date().formatted(.iso8601.year().month().day()
                 .timeSeparator(.omitted).dateSeparator(.omitted).time(includingFractionalSeconds: false))
-            // 专用目录（明确的文件保护、不进备份）；目录建不出来时抛出，不生成文件。
-            let folder = try ExportFileStore(directory: directory).prepareDirectory()
+            // 专用目录（明确的文件保护、不进备份）；目录建不出来、保护等级或排除备份设不上时抛出，
+            // 在写第一块之前停下：不生成文件，调用方也不会提交进度。
+            let folder = try files.prepareDirectory()
             let fileURL = folder.appendingPathComponent("HealthExport-\(stamp)-\(UUID().uuidString.prefix(8)).json")
             let (byteCount, head) = try Self.writeChunked(document, to: fileURL, afterChunk: afterChunk)
             if let previousURL, previousURL != fileURL {
@@ -832,54 +844,51 @@ final class ExportModel {
     /// 正在使用、不能删除的文件：正在上传的、限时保留待恢复的。
     private func isFileInUse(_ url: URL) -> Bool {
         if url == sendingFileURL { return true }
-        if let kept = settings.recoverableExport, files.contains(url), url.lastPathComponent == kept.fileName { return true }
+        if let kept = recoverableFileURL, url == kept { return true }
         return false
     }
 
-    /// 发送开始时的摘要（发送没有成功时据此保留文件）。不在导出目录里的文件不保留。
+    /// 发送开始时的摘要（发送没有成功时据此保留文件）。不是导出目录里的合法导出文件就不保留。
+    /// 只有总条数和字节数：逐项明细和日期不进偏好设置。
     private struct RecoveryDraft {
         let fileURL: URL
-        let destinationHost: String?
+        let configured: SendHosts
         let sampleCount: Int
         let byteCount: Int
-        let metricCounts: [RecoverableExport.MetricCount]
-        let dataStart: Date?
-        let dataEnd: Date?
     }
 
-    private func recoveryDraft(for fileURL: URL) -> RecoveryDraft? {
-        guard files.contains(fileURL) else { return nil }
-        let host = URL(string: settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines))?.host
-        return RecoveryDraft(fileURL: fileURL, destinationHost: host, sampleCount: sampleCount,
-                             byteCount: exportByteCount,
-                             metricCounts: metricCounts.map { .init(type: $0.type, count: $0.count) },
-                             dataStart: dataStart, dataEnd: dataEnd)
-    }
-
-    /// 标记为待恢复（只保留最近一份）：上一份待恢复的文件若不在使用中就删掉。
-    private func keepForRecovery(_ draft: RecoveryDraft?, outcome: RecoverableExport.Outcome, at date: Date) {
-        guard let draft else { return }
+    /// 标记为待恢复（只保留最近一份）。同一份文件再次没成功时合并：文件层的未确认记录不被后来的失败抹掉。
+    /// 换成另一份文件时，上一份待恢复的文件（名字合法、且不在使用中）删掉。返回是否为这份文件写下了标记。
+    @discardableResult
+    private func keepForRecovery(_ draft: RecoveryDraft?, outcome: RecoverableExport.Outcome,
+                                 attempted: SendReceipt.Destination?, at date: Date) -> Bool {
+        guard let draft, files.isExportFile(draft.fileURL), draft.byteCount > 0 else { return false }
+        let name = draft.fileURL.lastPathComponent
         let previous = settings.recoverableExport
-        settings.recoverableExport = RecoverableExport(
-            fileName: draft.fileURL.lastPathComponent, keptAt: date, outcome: outcome,
-            destinationHost: draft.destinationHost, sampleCount: draft.sampleCount, byteCount: draft.byteCount,
-            metricCounts: draft.metricCounts, dataStart: draft.dataStart, dataEnd: draft.dataEnd)
-        if let previous, previous.fileName != draft.fileURL.lastPathComponent {
-            let previousURL = files.directory.appendingPathComponent(previous.fileName)
-            if previousURL != exportFileURL, previousURL != sendingFileURL {
+        let attempt = AttemptHosts(configured: draft.configured, attempted: attempted)
+        if let previous, previous.fileName == name {
+            settings.recoverableExport = previous.recording(attempt, outcome: outcome, at: date,
+                                                            sampleCount: draft.sampleCount, byteCount: draft.byteCount)
+        } else {
+            settings.recoverableExport = .first(fileName: name, attempt: attempt, outcome: outcome, at: date,
+                                                sampleCount: draft.sampleCount, byteCount: draft.byteCount)
+            if let previous, let previousURL = files.exportFileURL(named: previous.fileName),
+               previousURL != exportFileURL, previousURL != sendingFileURL {
                 try? FileManager.default.removeItem(at: previousURL)
             }
         }
+        return true
     }
 
-    /// 待恢复文件的位置。
+    /// 待恢复文件的位置；标记里的文件名不合法时为 nil（损坏的标记不能指向任意位置）。
     var recoverableFileURL: URL? {
-        settings.recoverableExport.map { files.directory.appendingPathComponent($0.fileName) }
+        settings.recoverableExport.flatMap { files.exportFileURL(named: $0.fileName) }
     }
 
     /// 首页可显示的待恢复文件（未过期）。
     func visibleRecoverableExport(now: Date = Date()) -> RecoverableExport? {
-        guard let kept = settings.recoverableExport, !kept.isExpired(at: now) else { return nil }
+        guard let kept = settings.recoverableExport, !kept.isExpired(at: now),
+              ExportFileStore.isExportFileName(kept.fileName) else { return nil }
         return kept
     }
 
@@ -889,28 +898,95 @@ final class ExportModel {
         return url == kept
     }
 
-    static let recoverableMissingMessage = "上次保留的文件已不在，可改选「指定时间段」重新导出。"
+    /// 这份文件的待恢复标记（当前文件就是标记指向的文件时）。
+    func recoverableExport(for url: URL?) -> RecoverableExport? {
+        guard let url, let kept = settings.recoverableExport, let keptURL = recoverableFileURL, url == keptURL else { return nil }
+        return kept
+    }
+
+    // MARK: 重发地址（Ato 652）
+
+    /// 本次手动发送会用的地址：总是当前设置，不用保留文件里记下的旧地址。只取主机名。
+    var currentSendAddress: CurrentSendAddress {
+        if settings.isEndpointRecordUnavailable { return .unreadable }
+        let primary = settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !primary.isEmpty else { return .unconfigured }
+        guard let primaryHost = HTTPSender.validatedURL(primary)?.host, !primaryHost.isEmpty else { return .invalid }
+        let backup = settings.backupEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !backup.isEmpty else {
+            return .valid(SendHosts(primary: SendHosts.normalized(primaryHost), backup: nil))
+        }
+        guard let backupHost = HTTPSender.validatedBackupURL(backup)?.host, !backupHost.isEmpty else { return .invalid }
+        return .valid(SendHosts(primary: SendHosts.normalized(primaryHost), backup: SendHosts.normalized(backupHost)))
+    }
+
+    /// 重新打开的保留文件在当前地址状态下不能发：没有配置地址，或地址暂时读不出（发送按钮不可点）。
+    var isRecoverableSendBlocked: Bool {
+        guard isPreviewingRecoverableExport else { return false }
+        switch currentSendAddress {
+        case .unconfigured, .unreadable: return true
+        case .valid, .invalid: return false
+        }
+    }
+
+    struct SendAddressChange: Equatable {
+        let fileName: String
+        /// nil：原发送地址未知。
+        let original: SendHosts?
+        let current: SendHosts
+    }
+
+    nonisolated struct ManualSendTarget: Sendable {
+        let endpoint: String
+        let backupEndpoint: String
+        let authorizationHeader: String
+        /// 发送方在每次向某一处发起 POST 前报告角色（主 / 备用），用来记下实际最后尝试的是哪一处。
+        let reportAttempt: @Sendable (SendReceipt.Destination) -> Void
+    }
+
+    /// 要发的是保留的文件，且当前主 / 备用主机和原发送时不同（或原发送地址未知）：返回需要用户确认的变化。
+    /// 当前地址不合规时不在这里拦，交给发送报出原有的地址错误。
+    func sendAddressChange(for fileURL: URL) -> SendAddressChange? {
+        guard let kept = recoverableExport(for: fileURL),
+              case .valid(let current) = currentSendAddress else { return nil }
+        let original = kept.originalSendHosts
+        guard original != current else { return nil }
+        return SendAddressChange(fileName: kept.fileName, original: original, current: current)
+    }
+
+    static let recoverableMissingMessage = RecoveryCopy.recoverableMissing
 
     /// 重新打开待恢复的文件：只打开预览，不发送；是否再发由用户在预览里点「发送到 API」决定。
+    /// 打开前核对文件：确实不在（或标记无效）才清除标记；暂时读不出保留标记、可以重试；
+    /// 为空、长度和记录不符或不是普通文件时不打开（不显示错的摘要，也不让人发残缺文件）。
     func reopenRecoverableExport() async {
         guard !isWorking, !showPreview, confirm == nil, let kept = settings.recoverableExport else { return }
-        guard !kept.isExpired(at: Date()) else {
+        guard !kept.isExpired(at: Date()), let url = files.exportFileURL(named: kept.fileName) else {
             settings.recoverableExport = nil
             errorMessage = Self.recoverableMissingMessage
             return
         }
-        let url = files.directory.appendingPathComponent(kept.fileName)
         isWorking = true
         defer { isWorking = false }
-        let head = try? await Task.detached(priority: .userInitiated) { try Self.readPreview(of: url) }.value
+        let expected = kept.byteCount
+        let result = await Task.detached(priority: .userInitiated) { Self.readRecoverable(url, expectedByteCount: expected) }.value
         // 等待期间标记变了（如另一处已清掉）：不打开。
         guard settings.recoverableExport == kept else { return }
-        guard let head else {
+        let head: (byteCount: Int, snippet: String, truncated: Bool)
+        switch result {
+        case .ok(let preview): head = preview
+        case .missing:
             settings.recoverableExport = nil
             errorMessage = Self.recoverableMissingMessage
             return
+        case .damaged:
+            errorMessage = RecoveryCopy.recoverableDamaged
+            return
+        case .unreadable:
+            errorMessage = RecoveryCopy.recoverableUnreadable
+            return
         }
-        if let current = exportFileURL, current != url, !isFileInUse(current) {
+        if let current = exportFileURL, current != url, files.isExportFile(current), !isFileInUse(current) {
             try? FileManager.default.removeItem(at: current)
         }
         exportFileURL = url
@@ -918,11 +994,35 @@ final class ExportModel {
         previewSnippet = head.snippet
         previewTruncated = head.truncated
         sampleCount = kept.sampleCount
-        metricCounts = kept.metricCounts.map { MetricCount(type: $0.type, count: $0.count) }
-        dataStart = kept.dataStart
-        dataEnd = kept.dataEnd
+        // 逐项明细和日期不进偏好设置，重新打开时摘要只有文件大小。
+        metricCounts = []
+        dataStart = nil
+        dataEnd = nil
         errorMessage = nil
         showPreview = true
+    }
+
+    nonisolated enum RecoverableRead: Sendable {
+        case ok((byteCount: Int, snippet: String, truncated: Bool))
+        case missing
+        case damaged
+        case unreadable
+    }
+
+    /// 核对保留的文件并读开头。在后台线程调用。
+    nonisolated static func readRecoverable(_ url: URL, expectedByteCount: Int) -> RecoverableRead {
+        switch ExportFileStore.inspect(url) {
+        case .missing: return .missing
+        case .unreadable: return .unreadable
+        case .notRegularFile: return .damaged
+        case .regular(let byteCount):
+            guard byteCount > 0, byteCount == expectedByteCount else { return .damaged }
+            do {
+                return .ok(try readPreview(of: url))
+            } catch {
+                return ExportFileStore.isMissing(error) ? .missing : .unreadable
+            }
+        }
     }
 
     /// 读文件开头生成预览片段（不读整份文件）。在后台线程调用。
@@ -944,11 +1044,12 @@ final class ExportModel {
         if let kept = settings.recoverableExport {
             if kept.isExpired(at: now) {
                 settings.recoverableExport = nil
-            } else {
+            } else if ExportFileStore.isExportFileName(kept.fileName) {
+                // 暂时读不出的保留文件也留着（标记还在就不删）。名字不合法的标记不影响清理哪些文件。
                 keep.insert(kept.fileName)
             }
         }
-        for url in [exportFileURL, sendingFileURL].compactMap({ $0 }) where files.contains(url) {
+        for url in [exportFileURL, sendingFileURL].compactMap({ $0 }) where files.isExportFile(url) {
             keep.insert(url.lastPathComponent)
         }
         let files = self.files
@@ -973,7 +1074,9 @@ final class ExportModel {
         manualSendOutcome = nil
     }
 
-    func send() async {
+    /// confirmingAddressChange：用户在地址确认框里点了「确认发送」时传入当时确认的变化；
+    /// 确认之后地址又变了，会重新要求确认。
+    func send(confirmingAddressChange confirmed: SendAddressChange? = nil) async {
         guard showPreview, !isWorking, !Task.isCancelled else { return }
         clearManualSendFeedback()
         // 第一次 await 之前就占用发送状态并记下这次尝试对应的预览文件和条数：
@@ -1009,20 +1112,70 @@ final class ExportModel {
             errorMessage = "没有可发送的数据，请先读取。"
             return
         }
+        // 上传前核对文件：导出目录里名字合法的导出文件、普通文件、能打开、非空；
+        // 保留的文件还要和记录的长度一致。只取大小（不读内容），上传时由 URLSession 从文件按需读取。
+        let kept = recoverableExport(for: fileURL)
+        let state: ExportFileStore.FileState
+        if files.isExportFile(fileURL) {
+            state = await Task.detached(priority: .userInitiated) { ExportFileStore.inspect(fileURL) }.value
+        } else {
+            state = .missing
+        }
+        guard manualFeedbackAttemptID == attemptID, showPreview, exportFileURL == attemptFileURL,
+              !Task.isCancelled else { return }
+        let byteCount: Int
+        switch (state, kept) {
+        case (.missing, .some):
+            settings.recoverableExport = nil
+            errorMessage = Self.recoverableMissingMessage
+            return
+        case (.unreadable, .some):
+            errorMessage = RecoveryCopy.recoverableUnreadable
+            return
+        case (.notRegularFile, .some):
+            errorMessage = RecoveryCopy.recoverableDamaged
+            return
+        case (.regular(let count), .some(let kept)) where count == 0 || count != kept.byteCount:
+            errorMessage = RecoveryCopy.recoverableDamaged
+            return
+        case (.regular(0), nil):
+            errorMessage = RecoveryCopy.emptyFile
+            return
+        case (.missing, nil), (.unreadable, nil), (.notRegularFile, nil):
+            errorMessage = RecoveryCopy.unreadableFile
+            return
+        case (.regular(let count), _):
+            byteCount = count
+        }
+        // 重发保留的文件：总是发到当前设置的地址。与原发送时不同（或原发送地址未知）就先确认，
+        // 用户点「确认发送」才发；确认时的文件或地址和现在对不上（比如确认期间地址又改了）就重新确认。
+        if let change = sendAddressChange(for: fileURL), change != confirmed {
+            pendingAddressChange = change
+            return
+        }
+        pendingAddressChange = nil
         errorMessage = nil
-        // 发送没有成功时，按发送开始时的摘要和原发送目标限时保留这份文件。
-        let recovery = recoveryDraft(for: fileURL)
+        // 发送没有成功时，按发送开始时的配置和摘要限时保留这份文件（只有主机名和总数）。
+        let configured: SendHosts
+        if case .valid(let hosts) = currentSendAddress {
+            configured = hosts
+        } else {
+            configured = SendHosts(primary: nil, backup: nil)
+        }
+        let recovery = RecoveryDraft(fileURL: fileURL, configured: configured,
+                                     sampleCount: sentSampleCount, byteCount: byteCount)
+        let attempts = AttemptRecorder()
         sendingFileURL = fileURL
         var transportInvoked = false
         do {
-            let sender = manualSender ?? HTTPSender(endpoint: settings.endpoint,
-                                                    backupEndpoint: settings.backupEndpoint,
-                                                    authorizationHeader: settings.authorizationHeader)
-            // 只取文件大小（不读内容）；上传时由 URLSession 从文件按需读取，不把整份文件读进内存。
-            let byteCount = try await Task.detached(priority: .userInitiated) {
-                try Self.fileByteCount(at: fileURL)
-            }.value
-            guard byteCount > 0, !Task.isCancelled else { return }
+            let target = ManualSendTarget(endpoint: settings.endpoint, backupEndpoint: settings.backupEndpoint,
+                                          authorizationHeader: settings.authorizationHeader,
+                                          reportAttempt: { attempts.record($0) })
+            let sender = manualSenderFactory?(target) ?? manualSender
+                ?? HTTPSender(endpoint: target.endpoint, backupEndpoint: target.backupEndpoint,
+                              authorizationHeader: target.authorizationHeader,
+                              attemptObserver: target.reportAttempt)
+            try Task.checkCancellation()
             transportInvoked = true
             let resultReceipt = try await sender.send(fileAt: fileURL)
             let date = Date()
@@ -1031,7 +1184,7 @@ final class ExportModel {
             settings.lastSendAttempt = SendAttempt(date: date, origin: .manual,
                                                    outcome: .success(sampleCount: sentSampleCount, destination: receipt.destination))
             // 已送达：这份文件不再需要恢复入口（文件本身留到下次导出或下次启动清理）。
-            if settings.recoverableExport?.fileName == fileURL.lastPathComponent, files.contains(fileURL) {
+            if recoverableExport(for: fileURL) != nil {
                 settings.recoverableExport = nil
             }
             guard manualFeedbackAttemptID == attemptID, !Task.isCancelled else { return }
@@ -1040,17 +1193,33 @@ final class ExportModel {
             )
         } catch {
             let outcome = transportInvoked ? SendAttempt.Outcome(sendError: error) : nil
+            var fileKept = false
             if let outcome {
                 let date = Date()
                 settings.lastSendAttempt = SendAttempt(date: date, origin: .manual, outcome: outcome)
                 // 真的发起过 POST 且没有成功：保留文件、提供重新打开的入口，不自动重发。预览关闭了也照样保留。
-                keepForRecovery(recovery, outcome: outcome == .deliveryUnconfirmed ? .deliveryUnconfirmed : .failure, at: date)
+                // 记下当时配置的主机和实际最后尝试的是哪一处；之前的未确认记录合并保留。
+                fileKept = keepForRecovery(recovery,
+                                           outcome: outcome == .deliveryUnconfirmed ? .deliveryUnconfirmed : .failure,
+                                           attempted: attempts.last, at: date)
             }
             guard manualFeedbackAttemptID == attemptID, !Task.isCancelled,
                   !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
             let result: ManualSendOutcome.Result = outcome == .deliveryUnconfirmed ? .deliveryUnconfirmed : .failure
-            manualSendOutcome = ManualSendOutcome(id: attemptID, result: result)
+            manualSendOutcome = ManualSendOutcome(id: attemptID, result: result, fileKept: fileKept)
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+/// 记下发送方报告的、实际最后尝试的是哪一处（主 / 备用）。
+private nonisolated final class AttemptRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _last: SendReceipt.Destination?
+
+    var last: SendReceipt.Destination? { lock.withLock { _last } }
+
+    func record(_ destination: SendReceipt.Destination) {
+        lock.withLock { _last = destination }
     }
 }

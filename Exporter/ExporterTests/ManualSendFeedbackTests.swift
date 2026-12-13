@@ -181,6 +181,9 @@ struct ManualSendFeedbackTests {
 
         #expect(fixture.model.settings.lastSendAttempt == prior)
         #expect(fixture.model.settings.lastSendReceipt == nil)
+        // 发送前就失败：给出各自的原因，不静默返回，也不说「文件已保留」。
+        #expect(fixture.model.errorMessage == (missing ? RecoveryCopy.unreadableFile : RecoveryCopy.emptyFile))
+        #expect(fixture.model.manualSendOutcome == nil)
     }
 
     @Test(arguments: [false, true])
@@ -250,9 +253,8 @@ struct ManualSendFeedbackTests {
 
         init(sender: any ExportFileSender, legacyReceipt: Data? = nil) throws {
             let suite = "ManualSendFeedbackTests-\(UUID())"
-            let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).json")
+            let fileURL = try ExportFileStore.makeTestExportFile(tag: "ManualSendFeedbackTests")
             let defaults = try #require(UserDefaults(suiteName: suite))
-            try Data("{}".utf8).write(to: fileURL, options: .atomic)
             if let legacyReceipt {
                 defaults.set(legacyReceipt, forKey: "settings.lastSendReceipt")
             }

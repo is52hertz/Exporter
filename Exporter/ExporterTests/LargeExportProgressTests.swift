@@ -33,6 +33,7 @@ final class FakeQueryEngine: @unchecked Sendable {
         let sortKey: String?
         let ascending: Bool?
         let anchor: HKQueryAnchor?
+        let predicate: NSPredicate?
 
         var isProbe: Bool { !anchored && limit == 1 }
     }
@@ -76,23 +77,24 @@ final class FakeQueryEngine: @unchecked Sendable {
 
     var engine: HealthQueryEngine {
         HealthQueryEngine(
-            sampleQuery: { type, _, limit, sort, completion in
-                self.start(type, anchored: false, limit: limit, sort: sort, anchor: nil) { completion($0) }
+            sampleQuery: { type, predicate, limit, sort, completion in
+                self.start(type, anchored: false, limit: limit, sort: sort, anchor: nil, predicate: predicate) { completion($0) }
             },
-            anchoredQuery: { type, _, anchor, limit, completion in
-                self.start(type, anchored: true, limit: limit, sort: [], anchor: anchor) { result in
+            anchoredQuery: { type, predicate, anchor, limit, completion in
+                self.start(type, anchored: true, limit: limit, sort: [], anchor: anchor, predicate: predicate) { result in
                     completion(result.map { ($0, 0, HKQueryAnchor(fromValue: 42)) })
                 }
             })
     }
 
     private func start(_ type: HKSampleType, anchored: Bool, limit: Int, sort: [NSSortDescriptor],
-                       anchor: HKQueryAnchor?,
+                       anchor: HKQueryAnchor?, predicate: NSPredicate?,
                        completion: @escaping @Sendable (Result<[HKSample], Error>) -> Void) -> HealthQueryStop {
         let (id, reply) = lock.withLock { () -> (Int, Reply) in
             let id = _calls.count
             let call = Call(id: id, identifier: type.identifier, anchored: anchored, limit: limit,
-                            sortKey: sort.first?.key, ascending: sort.first?.ascending, anchor: anchor)
+                            sortKey: sort.first?.key, ascending: sort.first?.ascending, anchor: anchor,
+                            predicate: predicate)
             _calls.append(call)
             completions[id] = completion
             return (id, self.reply(call))
@@ -1001,10 +1003,17 @@ struct BoundedEstimateTests {
         #expect(estimate.allSatisfy {
             !$0.anchored && $0.limit == HealthKitManager.estimateLimitPerMetric && $0.sortKey == nil
         })
+        // 估算和完整读取用同一个谓词：所选起止、strictStartDate。
+        let expected = HKQuery.predicateForSamples(withStart: h.settings.rangeStart, end: h.settings.rangeEnd,
+                                                   options: [.strictStartDate]).predicateFormat
+        #expect(estimate.allSatisfy { $0.predicate?.predicateFormat == expected })
         h.model.confirmContinueAll()
         try await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
+        #expect(h.model.showPreview, "完整读取成功并进入预览")
+        #expect(h.model.errorMessage == nil)
         let full = Array(h.fake.calls.dropFirst(estimate.count))
         #expect(full.count == 2 && full.allSatisfy { !$0.anchored && $0.limit == HKObjectQueryNoLimit })
+        #expect(full.allSatisfy { $0.predicate?.predicateFormat == expected })
     }
 
     /// 到达上限：合计按上限计、标记为下限（「至少 N 条」）；不到上限时是准确条数。
@@ -1073,9 +1082,12 @@ struct BoundedEstimateTests {
         h.model.confirmContinueAll()
         #expect(h.model.isReading)
         try await waitUntil { h.fake.calls.filter { $0.limit == HKObjectQueryNoLimit }.count == 2 }
+        // 两项完整读取都已启动后才取消，否则下面的「都已停止」对一项甚至零项也成立。
+        try #require(h.fake.calls.filter { $0.limit == HKObjectQueryNoLimit }.count == 2)
         h.model.cancelReading()
         try await h.finished()
         let full = h.fake.calls.filter { $0.limit == HKObjectQueryNoLimit }
+        #expect(full.count == 2, "取消后没有再启动新的完整读取")
         #expect(Set(full.map(\.id)).isSubset(of: h.fake.stopped))
         #expect(h.model.statusMessage == "已取消读取，没有生成文件。")
         #expect(h.model.errorMessage == nil)

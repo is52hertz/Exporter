@@ -45,6 +45,23 @@ struct FileUploadSenderTests {
         #expect(fixture.calls.allSatisfy { $0.body == .file(fixture.fileURL) && $0.request.httpBody == nil })
     }
 
+    /// 报告实际尝试的角色（只报，不改路由和错误分类）：主地址没连上、备用地址结果未确认时，最后尝试的是备用地址。
+    @Test func attemptObserverReportsTheRolesActuallyTried() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        await #expect(throws: (any Error).self) {
+            try await fixture.send { host in
+                host == "primary.test" ? .fail(.cannotConnectToHost, Self.preHTTP) : .fail(.networkConnectionLost, POSTAttemptSummary())
+            }
+        }
+        #expect(fixture.attemptedRoles == [.primary, .backup])
+
+        let direct = try Fixture()
+        defer { direct.cleanUp() }
+        _ = try await direct.send { _ in .ok }
+        #expect(direct.attemptedRoles == [.primary], "主地址成功时不尝试备用地址")
+    }
+
     /// 已经看到 HTTP 往来后失败：结果不确定，不改发备用地址。
     @Test func uncertainFailureDoesNotFallBack() async throws {
         let fixture = try Fixture()
@@ -138,15 +155,20 @@ struct FileUploadSenderTests {
         let fileURL: URL
         let sender: HTTPSender
         private let log = OSAllocatedUnfairLock(initialState: [Call]())
+        private let attempted = OSAllocatedUnfairLock(initialState: [SendReceipt.Destination]())
 
         init(backup: String = "https://backup.test/hook", startAuthorization: POSTStartAuthorization? = nil) throws {
             fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("file-upload-\(UUID().uuidString).json")
             try Data("{}".utf8).write(to: fileURL)
+            let attempted = self.attempted
             sender = HTTPSender(endpoint: "https://primary.test/hook", backupEndpoint: backup,
-                                authorizationHeader: " Bearer test-token ", startAuthorization: startAuthorization)
+                                authorizationHeader: " Bearer test-token ", startAuthorization: startAuthorization,
+                                attemptObserver: { role in attempted.withLock { $0.append(role) } })
         }
 
         var calls: [Call] { log.withLock { $0 } }
+        /// 发送方报告的、依次尝试的角色。
+        var attemptedRoles: [SendReceipt.Destination] { attempted.withLock { $0 } }
 
         func send(_ reply: @escaping @Sendable (String?) -> Reply) async throws -> SendReceipt {
             try await sender.send(fileAt: fileURL) { [self] request, body, session in
@@ -215,8 +237,7 @@ struct ManualFileUploadModelTests {
     @Test func manualSendUploadsTheExportFileItself() async throws {
         let suite = "ManualFileUploadModelTests-\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
-        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).json")
-        try Data("{\"rows\":[]}".utf8).write(to: fileURL)
+        let fileURL = try ExportFileStore.makeTestExportFile(Data("{\"rows\":[]}".utf8), tag: "ManualFileUploadModelTests")
         defer {
             try? FileManager.default.removeItem(at: fileURL)
             defaults.removePersistentDomain(forName: suite)
