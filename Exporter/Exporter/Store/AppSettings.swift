@@ -56,6 +56,53 @@ final class AppSettings {
         backgroundPushEnabled = enabled
     }
 
+    /// 设置页整页草稿：地址与鉴权、待开启的推送、通知、阈值、UUID 一起暂存，
+    /// 点「完成」才写入；取消或下滑关闭直接丢弃。唯一例外是关闭推送，立即生效。
+    nonisolated struct SettingsDraft: Equatable, Sendable {
+        var connection: EndpointDraft
+        /// 本次设置中由关到开的推送；只在「完成」时随地址一起确认。
+        fileprivate(set) var enablesBackgroundPush = false
+        var backgroundNotificationMode: BackgroundNotificationMode
+        var largeExportThresholdDays: Int
+        var includeUUID: Bool
+
+        /// 开启推送要求草稿里有有效主地址，且整组地址可保存。
+        var canEnableBackgroundPush: Bool { connection.hasValidPrimaryEndpoint && connection.isValid }
+    }
+
+    func makeSettingsDraft() -> SettingsDraft {
+        SettingsDraft(connection: endpointDraft, backgroundNotificationMode: backgroundNotificationMode,
+                      largeExportThresholdDays: largeExportThresholdDays, includeUUID: includeUUID)
+    }
+
+    /// 草稿点「完成」后推送是否开启，供设置页显示开关及通知选项。
+    func backgroundPushEnabled(applying draft: SettingsDraft) -> Bool {
+        backgroundPushEnabled || (draft.enablesBackgroundPush && draft.canEnableBackgroundPush)
+    }
+
+    /// 设置页的推送开关：开启只记入草稿；关闭立即写入，取消也不会恢复开启。
+    func setBackgroundPush(_ enabled: Bool, in draft: inout SettingsDraft) {
+        if enabled {
+            guard !backgroundPushEnabled, draft.canEnableBackgroundPush else { return }
+            draft.enablesBackgroundPush = true
+        } else {
+            draft.enablesBackgroundPush = false
+            backgroundPushEnabled = false
+        }
+    }
+
+    /// 「完成」：先保存地址，再按草稿写入其余项；推送只在本次草稿要求开启时才打开。
+    @discardableResult
+    func applySettingsDraft(_ draft: SettingsDraft) -> Bool {
+        guard applyEndpointDraft(draft.connection) else { return false }
+        largeExportThresholdDays = min(max(draft.largeExportThresholdDays, Self.largeExportThresholdRange.lowerBound),
+                                       Self.largeExportThresholdRange.upperBound)
+        includeUUID = draft.includeUUID
+        backgroundNotificationMode = draft.backgroundNotificationMode
+        if draft.enablesBackgroundPush { setBackgroundPushEnabled(true, with: draft.connection) }
+        return true
+    }
+
     // 兼容既有读写方；设置页通过 applyEndpointDraft 一次替换整组配置。
     var endpoint: String {
         get { endpointDraft.endpoint }
@@ -93,6 +140,8 @@ final class AppSettings {
             guard backgroundPushEnabled != oldValue else { return }
             if backgroundPushEnabled {
                 saveBackgroundFailures(0)
+                // 用户重新开启即视为已复核指标选择。
+                backgroundPushNeedsReview = false
             } else {
                 resetBackgroundNotificationStreak()
             }
@@ -100,7 +149,13 @@ final class AppSettings {
         }
     }
 
-    enum BackgroundNotificationMode: String {
+    /// 启动时无法确认之前的指标选择（旧版未保存或存储值损坏）而自动暂停了推送；
+    /// 用户在设置中重新开启推送后清除。
+    private(set) var backgroundPushNeedsReview: Bool {
+        didSet { defaults.set(backgroundPushNeedsReview, forKey: Keys.backgroundPushNeedsReview) }
+    }
+
+    nonisolated enum BackgroundNotificationMode: String, Sendable {
         case off, failures, all
     }
 
@@ -224,16 +279,26 @@ final class AppSettings {
             try? JSONDecoder().decode(SendAttempt.self, from: $0)
         }
         self.backgroundNoticeRevisions = Self.loadBackgroundNoticeRevisions(from: defaults)
-        self.backgroundPushEnabled = defaults.bool(forKey: Keys.backgroundPushEnabled)
+        let selection = Self.loadSelectedMetrics(from: defaults)
+        var pushEnabled = defaults.bool(forKey: Keys.backgroundPushEnabled)
+        var needsReview = defaults.bool(forKey: Keys.backgroundPushNeedsReview)
+        if selection.needsWriteBack {
+            // 把默认 / 可读部分写成显式选择，之后重启不再走这里。
+            defaults.set(selection.metrics.map(\.rawValue), forKey: Keys.selectedMetrics)
+            if selection.scopeUnconfirmed && pushEnabled {
+                // 无法确认推送原来的范围：先暂停，等用户复核选择后在设置里重新开启。
+                pushEnabled = false
+                needsReview = true
+                defaults.set(false, forKey: Keys.backgroundPushEnabled)
+                defaults.set(true, forKey: Keys.backgroundPushNeedsReview)
+            }
+        }
+        self.selectedMetrics = selection.metrics
+        self.backgroundPushEnabled = pushEnabled
+        self.backgroundPushNeedsReview = needsReview
         self.backgroundNotificationMode = defaults.string(forKey: Keys.backgroundNotificationMode)
             .flatMap(BackgroundNotificationMode.init(rawValue:)) ?? .off
         self.backgroundFailures = min(3, max(0, defaults.integer(forKey: Keys.backgroundFailures)))
-
-        if let raw = defaults.array(forKey: Keys.selectedMetrics) as? [String] {
-            self.selectedMetrics = Set(raw.compactMap(HealthMetric.init(rawValue:)))
-        } else {
-            self.selectedMetrics = Set(HealthMetric.registered)
-        }
 
         let now = Date()
         self.rangeEnd = now
@@ -250,6 +315,23 @@ final class AppSettings {
         } ?? 3
         self.includeUUID = defaults.object(forKey: Keys.includeUUID) as? Bool ?? false
         self.hasRequestedAuthorization = defaults.bool(forKey: Keys.hasRequestedAuth)
+    }
+
+    /// 读取所选指标：
+    /// - 无存储值且推送关闭：初装（或从未开过推送的旧版），沿用默认全选，推送本就关闭；
+    /// - 无存储值但推送已开：旧版从未保存过选择，或该值丢失，无法确认推送原来的范围；
+    /// - 不是字符串数组（类型损坏 / 混合类型）：只保留能识别的指标，不扩大，同样视为范围未确认；
+    /// - 字符串数组：丢弃未知 id，保留已知项（只会缩小范围）；合法空数组保持为空。
+    private static func loadSelectedMetrics(from defaults: UserDefaults)
+        -> (metrics: Set<HealthMetric>, needsWriteBack: Bool, scopeUnconfirmed: Bool) {
+        guard let stored = defaults.object(forKey: Keys.selectedMetrics) else {
+            return (Set(HealthMetric.registered), true, true)
+        }
+        if let raw = stored as? [String] {
+            return (Set(raw.compactMap(HealthMetric.init(rawValue:))), false, false)
+        }
+        let readable = (stored as? [Any])?.compactMap { $0 as? String } ?? []
+        return (Set(readable.compactMap(HealthMetric.init(rawValue:))), true, true)
     }
 
     private static func loadBackgroundNoticeRevisions(from defaults: UserDefaults) -> [String: String] {
@@ -296,6 +378,7 @@ final class AppSettings {
         static let lastSendAttempt = "settings.lastSendAttempt.v1"
         static let authHeader = "settings.authHeader"
         static let backgroundPushEnabled = "settings.backgroundPushEnabled"
+        static let backgroundPushNeedsReview = "settings.backgroundPushNeedsReview"
         static let backgroundNotificationMode = "settings.backgroundNotificationMode"
         static let backgroundFailures = "settings.backgroundFailures"
         static let backgroundNoticeRevisions = "settings.backgroundNoticeRevisions.v1"
