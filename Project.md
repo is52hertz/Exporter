@@ -13,7 +13,7 @@
 
 候选（未做）：快捷指令（App Intents）让用户自动保存/转发。
 
-**分发**：自用/个人，不上架。**bundle id**：`cn.Teethe.Exporter`。
+**分发**：自用/个人，不上架。**bundle id**：`cn.Teethe.HealthExporter`。
 
 ## 2. 需求确认（与用户逐项敲定的决策）
 
@@ -202,7 +202,7 @@ xcodebuild test -scheme Exporter -sdk iphonesimulator \
 # 安装运行 + 截图
 xcrun simctl boot "iPhone 17 Pro"; \
 xcrun simctl install booted <Exporter.app 路径>; \
-xcrun simctl launch booted cn.Teethe.Exporter; \
+xcrun simctl launch booted cn.Teethe.HealthExporter; \
 xcrun simctl io booted screenshot /tmp/shot.png
 ```
 

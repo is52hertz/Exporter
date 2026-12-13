@@ -13,7 +13,7 @@ Tool-specific files (`CLAUDE.md`) point here.
 
 ## Product
 
-`Exporter` is a native Apple app (Swift + SwiftUI, iPhone / iOS 26) that reads the user's authorized HealthKit health & fitness data, normalizes it into a versioned JSON schema, and either previews/shares it locally or POSTs it to a user-configured remote API. Bundle id: `cn.Teethe.Exporter`. Read-only with respect to HealthKit; personal/self-use, not App Store distribution.
+`Exporter` is a native Apple app (Swift + SwiftUI, iPhone / iOS 26) that reads the user's authorized HealthKit health & fitness data, normalizes it into a versioned JSON schema, and either previews/shares it locally or POSTs it to a user-configured remote API. Bundle id: `cn.Teethe.HealthExporter`. Read-only with respect to HealthKit; personal/self-use, not App Store distribution.
 
 ## Project Phase
 
