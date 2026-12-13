@@ -528,6 +528,8 @@ struct EndpointKeychainTests {
             let settings = AppSettings(defaults: defaults, endpointStore: store)
             let editor = Self.editor(for: settings)
             #expect(editor.draft.connection == .empty)
+            // 输入框写回同样的值不算改动。
+            editor.draft.connection.endpoint = ""
 
             store.readFailure = nil
             #expect(await settings.reloadEndpointRecordIfNeeded())
@@ -549,6 +551,203 @@ struct EndpointKeychainTests {
             edited.endpointRecordChanged()
             #expect(untouched.draft.connection == Self.draft)
             #expect(edited.draft.connection == Self.replacement)
+        }
+    }
+
+    enum EditedFinish: String, CaseIterable {
+        case done
+        /// 设置页还没收到恢复的刷新事件就点「完成」。
+        case doneBeforeRefreshEvent
+        case cancel
+    }
+
+    /// 读不出时打开设置并输入 B，期间恢复 A；用户再把地址和令牌全部清空。
+    /// 「完成」必须真正清掉 A（页面写着主地址留空只在本机预览），重启后也没有后台配置；「取消」则保留 A。
+    @Test(arguments: EditedFinish.allCases)
+    func recoveryWhileEditingThenClearingRemovesTheOldAddress(_ finish: EditedFinish) async throws {
+        try await withDefaults { defaults, store in
+            defaults.set(["stepCount"], forKey: "settings.selectedMetrics")
+            let saved = AppSettings(defaults: defaults, endpointStore: store)
+            #expect(await saved.applyEndpointDraft(Self.draft))
+            saved.setBackgroundPushEnabled(true, with: Self.draft)
+
+            store.readFailure = errSecInteractionNotAllowed
+            let settings = AppSettings(defaults: defaults, endpointStore: store)
+            let editor = Self.editor(for: settings)
+            editor.draft.connection = Self.replacement
+            store.readFailure = nil
+            #expect(await settings.reloadEndpointRecordIfNeeded())
+            if finish != .doneBeforeRefreshEvent {
+                editor.endpointRecordChanged()
+                #expect(editor.draft.connection == Self.replacement, "改过的输入保留")
+            }
+            editor.draft.connection = .empty
+
+            switch finish {
+            case .done, .doneBeforeRefreshEvent:
+                #expect(await editor.save())
+                #expect(settings.endpointDraft == .empty)
+                #expect(store.records.isEmpty)
+                #expect(BackgroundDelivery(settings: settings, health: HealthKitManager()).currentConfiguration() == nil)
+                let relaunched = AppSettings(defaults: defaults, endpointStore: store)
+                #expect(relaunched.endpointRecordStatus == .available)
+                #expect(relaunched.endpointDraft == .empty)
+                #expect(!relaunched.hasEndpoint)
+                let delivery = BackgroundDelivery(settings: relaunched, health: HealthKitManager())
+                #expect(delivery.currentConfiguration() == nil)
+                #expect(delivery.observationScope() == nil)
+            case .cancel:
+                editor.cancel()
+                let relaunched = AppSettings(defaults: defaults, endpointStore: store)
+                Self.expectTargetsA(settings, BackgroundDelivery(settings: settings, health: HealthKitManager()))
+                Self.expectTargetsA(relaunched, BackgroundDelivery(settings: relaunched, health: HealthKitManager()))
+            }
+        }
+    }
+
+    // MARK: 整页一次提交（Sol 602 · 2）
+
+    /// 原来向 A 推送且带 UUID；改 B 并关闭 UUID 一起「完成」。清理旧记录卡住期间，
+    /// 当前进程和用同一偏好、存储模拟的重启都只会看到 B + UUID 关；候选项失败时保持 A + UUID 开。
+    @Test(arguments: [false, true])
+    func addressChangeAndUUIDOffAreCommittedTogether(candidateFails: Bool) async throws {
+        try await withDefaults { defaults, store in
+            defaults.set(["stepCount"], forKey: "settings.selectedMetrics")
+            let settings = AppSettings(defaults: defaults, endpointStore: store)
+            #expect(await settings.applyEndpointDraft(Self.draft))
+            settings.includeUUID = true
+            settings.setBackgroundPushEnabled(true, with: Self.draft)
+            let delivery = BackgroundDelivery(settings: settings, health: HealthKitManager())
+            #expect(delivery.currentConfiguration()?.endpoint == Self.primary)
+            #expect(delivery.currentConfiguration()?.includeUUID == true)
+
+            let editor = Self.editor(for: settings)
+            editor.draft.connection = Self.replacement
+            editor.draft.includeUUID = false
+
+            if candidateFails {
+                store.writeFailure = errSecInteractionNotAllowed
+                #expect(await editor.save() == false)
+                for current in [settings, AppSettings(defaults: defaults, endpointStore: store)] {
+                    let configuration = BackgroundDelivery(settings: current, health: HealthKitManager()).currentConfiguration()
+                    #expect(configuration?.endpoint == Self.primary)
+                    #expect(configuration?.authorizationHeader == Self.token)
+                    #expect(configuration?.includeUUID == true)
+                }
+                return
+            }
+
+            let gate = DispatchSemaphore(value: 0)
+            store.cleanupGate = gate
+            let save = Task { await editor.save() }
+            try await waitUntil { store.cleanupsWaiting == 1 }
+            #expect(editor.isSaving, "仍在清理旧记录")
+            for (name, current) in [("当前进程", settings), ("模拟重启", AppSettings(defaults: defaults, endpointStore: store))] {
+                let configuration = BackgroundDelivery(settings: current, health: HealthKitManager()).currentConfiguration()
+                #expect(configuration?.endpoint == Self.replacement.endpoint, "\(name)")
+                #expect(configuration?.authorizationHeader == Self.replacement.authorizationHeader, "\(name)")
+                #expect(configuration?.includeUUID == false, "\(name) 不能是 B + UUID 开")
+            }
+            #expect(defaults.object(forKey: "settings.commitPending.v1") == nil)
+
+            gate.signal()
+            #expect(await save.value)
+            #expect(delivery.currentConfiguration()?.endpoint == Self.replacement.endpoint)
+            #expect(delivery.currentConfiguration()?.includeUUID == false)
+            #expect(store.records.count == 1)
+            #expect(store.storedFields?["endpoint"] == Self.replacement.endpoint)
+        }
+    }
+
+    /// 整页提交途中进程退出（标记仍在）：重启后暂停推送，不按半新半旧的设置发送。
+    @Test func interruptedPageCommitPausesPushOnRelaunch() async throws {
+        try await withDefaults { defaults, store in
+            defaults.set(["stepCount"], forKey: "settings.selectedMetrics")
+            let settings = AppSettings(defaults: defaults, endpointStore: store)
+            #expect(await settings.applyEndpointDraft(Self.draft))
+            settings.includeUUID = true
+            settings.setBackgroundPushEnabled(true, with: Self.draft)
+
+            defaults.set(true, forKey: "settings.commitPending.v1")
+            let relaunched = AppSettings(defaults: defaults, endpointStore: store)
+            #expect(!relaunched.backgroundPushEnabled)
+            #expect(BackgroundDelivery(settings: relaunched, health: HealthKitManager()).currentConfiguration() == nil)
+            #expect(defaults.object(forKey: "settings.commitPending.v1") == nil)
+            #expect(!AppSettings(defaults: defaults, endpointStore: store).backgroundPushEnabled)
+        }
+    }
+
+    // MARK: 手动发送等钥匙串时不跨预览（Sol 602 · 1）
+
+    /// 预览 A 点发送时钥匙串还在读；等待期间关闭 A、换成 B。放行后（读成功或失败）都不发送、
+    /// 不弹旧错误、不改发送记录；B 要用户自己点才发。
+    @Test(arguments: [true, false])
+    func manualSendWaitingForTheKeychainIsDroppedWhenThePreviewChanges(readSucceeds: Bool) async throws {
+        try await withDefaults { defaults, store in
+            #expect(await AppSettings(defaults: defaults, endpointStore: store).applyEndpointDraft(Self.draft))
+            let gate = DispatchSemaphore(value: 0)
+            store.synchronousAccess = false
+            store.readGate = gate
+            let settings = AppSettings(defaults: defaults, endpointStore: store)
+            let sender = RecordingSender()
+            let fixture = try ModelFixture(settings: settings, sender: sender)
+            defer { fixture.cleanUp() }
+            let model = fixture.model
+
+            let first = Task { await model.send() }
+            try await waitUntil { store.readsWaiting == 1 }
+            #expect(model.isSending)
+            await model.send()  // 等待期间再点：直接返回
+            #expect(store.readsWaiting == 1)
+
+            // 关闭 A，完成另一次导出并打开 B。
+            model.showPreview = false
+            let fileB = FileManager.default.temporaryDirectory.appendingPathComponent("EndpointKeychainTests-B-\(UUID()).json")
+            try Data("{\"b\":1}".utf8).write(to: fileB, options: .atomic)
+            defer { try? FileManager.default.removeItem(at: fileB) }
+            model.exportFileURL = fileB
+            model.sampleCount = 2
+            model.showPreview = true
+
+            if !readSucceeds { store.readFailure = errSecInteractionNotAllowed }
+            store.readGate = nil
+            gate.signal()
+            await first.value
+
+            #expect(sender.count == 0)
+            #expect(model.errorMessage == nil)
+            #expect(model.manualSendOutcome == nil)
+            #expect(!model.isSending && !model.isWorking)
+            #expect(settings.lastSendAttempt == nil)
+            #expect(settings.lastSendReceipt == nil)
+
+            // B 由用户自己点发送。
+            store.readFailure = nil
+            await model.send()
+            #expect(sender.count == 1)
+            #expect(settings.lastSendAttempt?.outcome == .success(sampleCount: 2, destination: .primary))
+        }
+    }
+
+    /// 等钥匙串期间连点：最多发送一次。
+    @Test func repeatedTapsWhileWaitingForTheKeychainSendOnce() async throws {
+        try await withDefaults { defaults, store in
+            #expect(await AppSettings(defaults: defaults, endpointStore: store).applyEndpointDraft(Self.draft))
+            let gate = DispatchSemaphore(value: 0)
+            store.synchronousAccess = false
+            store.readGate = gate
+            let settings = AppSettings(defaults: defaults, endpointStore: store)
+            let sender = RecordingSender()
+            let fixture = try ModelFixture(settings: settings, sender: sender)
+            defer { fixture.cleanUp() }
+
+            let taps = (0..<3).map { _ in Task { await fixture.model.send() } }
+            try await waitUntil { store.readsWaiting == 1 }
+            await fixture.model.send()
+            store.readGate = nil
+            gate.signal()
+            for tap in taps { await tap.value }
+            #expect(sender.count == 1)
         }
     }
 

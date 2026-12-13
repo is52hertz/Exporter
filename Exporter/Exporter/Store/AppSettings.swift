@@ -106,24 +106,48 @@ final class AppSettings {
 
     /// 写入独立的候选项并读回核对，成功后才切换生效 id；任何一步失败，原生效记录保持完整且继续使用。
     private func storeEndpointDraft(_ draft: EndpointDraft) async -> Bool {
-        guard !isSavingEndpoint else { return false }
+        switch await prepareEndpointCandidate(draft) {
+        case .failed: return false
+        case .unchanged: return true
+        case .ready(let id):
+            commitEndpointRecord(id: id, draft: draft)
+            await finishEndpointSave(keeping: id)
+            return true
+        }
+    }
+
+    private enum EndpointCandidate {
+        case unchanged
+        case failed
+        /// 已核对的候选项 id（"" 表示清空）。此时 isSavingEndpoint 仍为 true，
+        /// 调用方须在同一段同步代码里 commitEndpointRecord，然后 finishEndpointSave。
+        case ready(String)
+    }
+
+    /// 保存的前半段：等进行中的读取结束，写入候选项并读回核对。不改动生效 id 和内存配置。
+    private func prepareEndpointCandidate(_ draft: EndpointDraft) async -> EndpointCandidate {
+        guard !isSavingEndpoint else { return .failed }
         isSavingEndpoint = true
-        defer { isSavingEndpoint = false }
         // 启动读取的清理与本次写入不能交错：先等读取结束。
         if let endpointLoadTask { _ = await endpointLoadTask.value }
-        guard draft != endpointDraft else { return true }
-        var id = ""
-        if draft != .empty {
-            guard let written = await endpointVault.writeCandidate(draft) else {
-                endpointSaveFailed = true
-                return false
-            }
-            id = written
+        guard draft != endpointDraft else {
+            isSavingEndpoint = false
+            return .unchanged
         }
-        commitEndpointRecord(id: id, draft: draft)
-        // 切换之后才删除被替换的旧项；删除失败只会留下不再被读取的残留，下次启动时清理。
+        guard draft != .empty else { return .ready("") }
+        guard let id = await endpointVault.writeCandidate(draft) else {
+            endpointSaveFailed = true
+            isSavingEndpoint = false
+            return .failed
+        }
+        return .ready(id)
+    }
+
+    /// 保存的后半段：切换之后才删除被替换的旧项；删除失败只会留下不再被读取的残留，下次启动时清理。
+    /// 清理期间仍算保存中，下一次保存不会与它交错。
+    private func finishEndpointSave(keeping id: String) async {
+        defer { isSavingEndpoint = false }
         await endpointVault.removeAll(except: id.isEmpty ? nil : id)
-        return true
     }
 
     /// 只用于支持同步访问的存储（测试用内存实现）；钥匙串存储必须走 applyEndpointDraft。
@@ -234,11 +258,15 @@ final class AppSettings {
     /// 设置页整页草稿：地址与鉴权、待开启的推送、通知、阈值、UUID 一起暂存，
     /// 点「完成」才写入；取消或下滑关闭直接丢弃。唯一例外是关闭推送，立即生效。
     nonisolated struct SettingsDraft: Equatable, Sendable {
-        var connection: EndpointDraft
+        var connection: EndpointDraft {
+            didSet { if connection != oldValue { connectionEdited = true } }
+        }
+        /// 用户是否改过地址 / 鉴权（改回原值也算）。没改过时「完成」不写钥匙串：
+        /// 打开设置时记录读不出、字段为空，即使之后记录恢复且刷新事件还没到，也不会用空白覆盖恢复的配置。
+        fileprivate(set) var connectionEdited = false
         /// 本次设置中由关到开的推送；只在「完成」时随地址一起确认。
         fileprivate(set) var enablesBackgroundPush = false
-        /// 打开设置页时的已保存地址。草稿地址与它相同表示用户没改，「完成」时不写钥匙串，
-        /// 即使期间记录从不可读恢复了，也不会用打开时的空白覆盖已恢复的配置。
+        /// 草稿所依据的已保存地址：打开设置时的值，记录恢复时无条件更新（见 refreshSavedConnection）。
         fileprivate(set) var savedConnection: EndpointDraft?
         var backgroundNotificationMode: BackgroundNotificationMode
         var largeExportThresholdDays: Int
@@ -255,11 +283,15 @@ final class AppSettings {
         return draft
     }
 
-    /// 设置页打开期间记录读取完成：用户没改过地址时换成刚读出的配置，改过则保留用户输入。
+    /// 设置页打开期间记录读取完成：比较基线一律换成刚读出的配置；
+    /// 用户没动过地址时输入框也换成它，动过则保留用户输入（之后清空再「完成」会真正清掉恢复的配置）。
     func refreshSavedConnection(in draft: inout SettingsDraft) {
-        guard draft.savedConnection != endpointDraft, draft.connection == draft.savedConnection else { return }
-        draft.connection = endpointDraft
+        guard draft.savedConnection != endpointDraft else { return }
         draft.savedConnection = endpointDraft
+        if !draft.connectionEdited {
+            draft.connection = endpointDraft
+            draft.connectionEdited = false
+        }
     }
 
     /// 草稿点「完成」后推送是否开启，供设置页显示开关及通知选项。
@@ -282,12 +314,23 @@ final class AppSettings {
     @discardableResult
     func applySettingsDraft(_ draft: SettingsDraft) async -> Bool {
         let disableGeneration = backgroundPushDisableGeneration
-        // 地址与鉴权写入钥匙串并读回核对；失败时其余项不写入，推送也不会开启。
-        if draft.connection != draft.savedConnection {
-            guard await applyEndpointDraft(draft.connection) else { return false }
+        guard draft.connection.isValid else { return false }
+        // 前半段（可 await）：地址与鉴权写入候选项并读回核对；失败时其余项不写入，推送也不会开启。
+        var candidateID: String?
+        if draft.connectionEdited {
+            switch await prepareEndpointCandidate(draft.connection) {
+            case .failed: return false
+            case .unchanged: break
+            case .ready(let id): candidateID = id
+            }
         } else {
-            guard draft.connection.isValid, canSaveEndpoint else { return false }
+            guard canSaveEndpoint else { return false }
         }
+
+        // 后半段：整页在主线程一次提交，中间没有 await，后台配置不会看到「新地址 + 旧选项」。
+        // 先落盘「整页提交中」标记、最后撤销：若进程在这几次写入之间退出，下次启动按未完成处理并暂停推送。
+        defaults.set(true, forKey: Keys.settingsCommitPending)
+        if let candidateID { commitEndpointRecord(id: candidateID, draft: draft.connection) }
         largeExportThresholdDays = min(max(draft.largeExportThresholdDays, Self.largeExportThresholdRange.lowerBound),
                                        Self.largeExportThresholdRange.upperBound)
         includeUUID = draft.includeUUID
@@ -296,6 +339,10 @@ final class AppSettings {
         if draft.enablesBackgroundPush, disableGeneration == backgroundPushDisableGeneration {
             setBackgroundPushEnabled(true, with: draft.connection)
         }
+        defaults.removeObject(forKey: Keys.settingsCommitPending)
+
+        // 提交完成后再清理被替换的旧记录。
+        if let candidateID { await finishEndpointSave(keeping: candidateID) }
         return true
     }
 
@@ -498,6 +545,13 @@ final class AppSettings {
         self.backgroundNoticeRevisions = Self.loadBackgroundNoticeRevisions(from: defaults)
         let selection = Self.loadSelectedMetrics(from: defaults)
         var pushEnabled = defaults.bool(forKey: Keys.backgroundPushEnabled)
+        if defaults.object(forKey: Keys.settingsCommitPending) != nil {
+            // 上次「完成」在整页提交途中退出：地址与 UUID 等选项可能只写了一部分，
+            // 不能确认后台该带哪些选项发往哪个地址，先暂停推送，等用户在设置里重新开启。
+            pushEnabled = false
+            defaults.set(false, forKey: Keys.backgroundPushEnabled)
+            defaults.removeObject(forKey: Keys.settingsCommitPending)
+        }
         var needsReview = defaults.bool(forKey: Keys.backgroundPushNeedsReview)
         if selection.needsWriteBack && selection.scopeUnconfirmed && pushEnabled {
             // 无法确认推送原来的范围：先暂停，等用户复核选择后在设置里重新开启。
@@ -605,6 +659,8 @@ final class AppSettings {
     private enum Keys {
         /// 当前生效的钥匙串记录 id，不含地址或凭据。不存在：从未提交（可迁移旧值）；""：已确认的空配置。
         static let activeEndpointRecordID = "settings.activeEndpointRecordID.v1"
+        /// 「完成」整页提交进行中；启动时仍存在说明上次提交被中断。
+        static let settingsCommitPending = "settings.commitPending.v1"
         // 以下四个是旧版本的明文键，仅用于迁移与清理。
         static let endpointConfiguration = "settings.endpointConfiguration"
         static let endpoint = "settings.endpoint"

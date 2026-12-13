@@ -17,6 +17,8 @@ nonisolated final class InMemoryEndpointRecordStore: EndpointRecordStore, @unche
         var deleteCount = 0
         var readCount = 0
         var readsWaiting = 0
+        var cleanupGate: DispatchSemaphore?
+        var cleanupsWaiting = 0
     }
 
     private let lock = NSLock()
@@ -55,6 +57,13 @@ nonisolated final class InMemoryEndpointRecordStore: EndpointRecordStore, @unche
         get { locked { $0.readGate } }
         set { locked { $0.readGate = newValue } }
     }
+    /// 非 nil 时下一次 allIDs()（保存或读取后的清理）先等待该信号量；只拦一次。
+    var cleanupGate: DispatchSemaphore? {
+        get { locked { $0.cleanupGate } }
+        set { locked { $0.cleanupGate = newValue } }
+    }
+    /// 正卡在 cleanupGate 上的清理数。
+    var cleanupsWaiting: Int { locked { $0.cleanupsWaiting } }
     /// false 时 AppSettings 走与真实钥匙串相同的后台读取路径。
     var synchronousAccess: Bool {
         get { locked { $0.synchronousAccess } }
@@ -101,7 +110,15 @@ nonisolated final class InMemoryEndpointRecordStore: EndpointRecordStore, @unche
     }
 
     func allIDs() throws -> [String] {
-        try locked { state in
+        if let gate = locked({ state -> DispatchSemaphore? in
+            defer { state.cleanupGate = nil }
+            if state.cleanupGate != nil { state.cleanupsWaiting += 1 }
+            return state.cleanupGate
+        }) {
+            gate.wait()
+            locked { $0.cleanupsWaiting -= 1 }
+        }
+        return try locked { state in
             if let failure = state.readFailure { throw EndpointRecordStoreError(status: failure) }
             return Array(state.records.keys)
         }
