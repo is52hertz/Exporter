@@ -242,8 +242,10 @@ struct BackgroundSendNotificationsTests {
         fixture.whileScheduling = nil
         await fixture.settle()
         #expect(fixture.requests.map(\.identifier) == [BackgroundSendNotifications.successIdentifier])
-        // 退出时排入的撤回在这次添加返回之后执行；成功前先撤回旧的失败通知（另一条通道）。
-        #expect(fixture.center.events(for: BackgroundSendNotifications.successIdentifier) == ["add", "remove-start", "remove"])
+        // 添加还没回调时退出：先尽力撤一次，排队的撤回仍在这次添加返回之后执行；
+        // 成功前先撤回旧的失败通知（另一条通道）。
+        #expect(fixture.center.events(for: BackgroundSendNotifications.successIdentifier)
+                == ["add", "remove-start", "remove", "remove-start", "remove"])
         #expect(fixture.center.events(for: BackgroundSendNotifications.failureIdentifier) == ["remove-start", "remove"])
         #expect(fixture.requests.allSatisfy { fixture.presentationOptions(for: $0).isEmpty })
     }
@@ -331,8 +333,8 @@ struct BackgroundSendNotificationsTests {
         fixture.whileScheduling = nil
         let old = try #require(fixture.requests.first)
         await fixture.settle()
-        // 恢复时排入的撤回在这次添加返回之后才执行，不需要添加返回后再撤一次。
-        #expect(fixture.removedNotices == [old.identifier])
+        // 添加还没回调时恢复：先尽力撤一次，排入的撤回在这次添加返回之后再执行一次。
+        #expect(fixture.removedNotices == [old.identifier, old.identifier])
         #expect(fixture.presentationOptions(for: old).isEmpty)
         await fixture.notifications.report(.notConfirmed)
         #expect(fixture.requests.count == 1)
@@ -373,8 +375,9 @@ struct BackgroundSendNotificationsTests {
         let old = try #require(fixture.requests.first)
         let current = try #require(fixture.requests.last)
         #expect(fixture.requests.count == 2)
-        #expect(fixture.removedNotices == [old.identifier])
-        #expect(fixture.center.events(for: old.identifier) == ["add", "remove-start", "remove", "add"])
+        #expect(fixture.removedNotices == [old.identifier, old.identifier])
+        #expect(fixture.center.events(for: old.identifier)
+                == ["add", "remove-start", "remove", "remove-start", "remove", "add"])
         #expect(fixture.presentationOptions(for: old).isEmpty)
         #expect(fixture.presentationOptions(for: current) == [.banner, .list, .sound])
     }
@@ -492,7 +495,8 @@ struct BackgroundSendNotificationsTests {
         var removedNotices: [String] { center.removed }
         var whileScheduling: (@MainActor () async -> Void)?
 
-        lazy var notifications = BackgroundSendNotifications(settings: settings, center: center.center)
+        lazy var notifications = BackgroundSendNotifications(settings: settings, center: center.center,
+                                                             beforeStartingAdd: center.beforeStartingAdd)
 
         /// 等排入的系统撤回 / 添加都结束（撤回在后台队列上执行，不再随设置改动同步完成）。
         func settle() async {

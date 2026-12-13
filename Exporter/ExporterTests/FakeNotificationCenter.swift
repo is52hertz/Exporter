@@ -1,11 +1,13 @@
 import Foundation
+import Testing
 import UserNotifications
 @testable import Exporter
 
 /// 测试用的通知中心：不碰真实的通知服务，按调用顺序记录事件。撤回可以卡住（模拟通知服务很慢），
 /// 添加可以由测试挂起或失败。schedule / removeNotice 从通知的后台队列进来，所以记录都加锁。
 ///
-/// 事件：`authorization`、`add:<id>`、`add-failed:<id>`、`remove-start:<id>`、`remove:<id>`（撤回返回）。
+/// 事件：`authorization`、`add-start:<id>`（后台队列要交给系统、认领许可之前）、`add:<id>`、`add-failed:<id>`、
+/// `remove-start:<id>`、`remove:<id>`（撤回返回）。
 nonisolated final class FakeNotificationCenter: @unchecked Sendable {
     typealias Authorization = BackgroundSendNotifications.Authorization
 
@@ -17,10 +19,11 @@ nonisolated final class FakeNotificationCenter: @unchecked Sendable {
     private var checks = 0
     private var failing = false
     private var removalsHeld = false
+    private var addStartsHeld = false
     private var removalOnMain = false
     private var addHook: (@MainActor @Sendable (UNNotificationRequest) async -> Void)?
     private var authorizationHook: (@MainActor @Sendable () async -> Void)?
-    private var watchers: [(event: String, count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    private var watchers: [UUID: (event: String, count: Int, continuation: CheckedContinuation<Void, Never>)] = [:]
 
     var authorization: Authorization {
         get { condition.withLock { currentAuthorization } }
@@ -57,12 +60,13 @@ nonisolated final class FakeNotificationCenter: @unchecked Sendable {
     /// 有没有撤回是在主线程上执行的。
     var removalRanOnMainThread: Bool { condition.withLock { removalOnMain } }
 
-    /// 某个 identifier 的事件序列（去掉 identifier）。
+    /// 某个 identifier 的系统调用序列（去掉 identifier；不含 `add-start`，它不是系统调用）。
     func events(for identifier: String) -> [String] {
         events.compactMap { event in
             guard let separator = event.firstIndex(of: ":"),
                   event[event.index(after: separator)...] == identifier else { return nil }
-            return String(event[..<separator])
+            let name = String(event[..<separator])
+            return name == "add-start" ? nil : name
         }
     }
 
@@ -86,17 +90,52 @@ nonisolated final class FakeNotificationCenter: @unchecked Sendable {
         }
     }
 
-    /// 等到 event 累计出现 count 次（不轮询）。
-    func until(_ event: String, count: Int = 1) async {
+    /// 之后的添加在后台队列上、认领启动许可之前卡住，直到 releaseAddStarts()（最多 60 秒）。
+    func holdAddStarts() {
+        condition.withLock { addStartsHeld = true }
+    }
+
+    func releaseAddStarts() {
+        condition.withLock {
+            addStartsHeld = false
+            condition.broadcast()
+        }
+    }
+
+    /// 注入 BackgroundSendNotifications(beforeStartingAdd:)。
+    var beforeStartingAdd: @Sendable (String) -> Void {
+        { [self] identifier in
+            condition.withLock {
+                record("add-start:\(identifier)")
+                let limit = Date().addingTimeInterval(60)
+                while addStartsHeld, condition.wait(until: limit) {}
+            }
+        }
+    }
+
+    /// 等到 event 累计出现 count 次（不轮询）。最多等 timeout；超时记一次测试失败并返回，
+    /// 等待者由先到的一方摘掉并恢复，不会恢复两次。
+    func until(_ event: String, count: Int = 1, timeout: Duration = .seconds(30),
+               sourceLocation: SourceLocation = #_sourceLocation) async {
+        let id = UUID()
+        let timer = Task { [self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            let waiter = condition.withLock { watchers.removeValue(forKey: id) }
+            if let waiter {
+                Issue.record("等事件 \(event)（第 \(count) 次）超时", sourceLocation: sourceLocation)
+                waiter.continuation.resume()
+            }
+        }
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             condition.withLock {
                 if recorded.filter({ $0 == event }).count >= count {
                     continuation.resume()
                 } else {
-                    watchers.append((event, count, continuation))
+                    watchers[id] = (event, count, continuation)
                 }
             }
         }
+        timer.cancel()
     }
 
     /// 注入 BackgroundSendNotifications / BackgroundDelivery.Environment 的入口。
@@ -150,9 +189,9 @@ nonisolated final class FakeNotificationCenter: @unchecked Sendable {
     /// 调用方持有锁。
     private func record(_ event: String) {
         recorded.append(event)
-        let ready = watchers.filter { watcher in recorded.filter { $0 == watcher.event }.count >= watcher.count }
-        watchers.removeAll { watcher in recorded.filter { $0 == watcher.event }.count >= watcher.count }
-        ready.forEach { $0.continuation.resume() }
+        let ready = watchers.filter { _, watcher in recorded.filter { $0 == watcher.event }.count >= watcher.count }
+        for id in ready.keys { watchers.removeValue(forKey: id) }
+        ready.values.forEach { $0.continuation.resume() }
     }
 }
 
