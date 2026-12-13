@@ -60,7 +60,9 @@ struct ContentView: View {
             }
             .disabled(model.isWorking)
             .overlay {
-                if model.isWorking {
+                if model.isReading {
+                    readingOverlay
+                } else if model.isWorking {
                     ProgressView().controlSize(.large)
                 }
             }
@@ -273,6 +275,26 @@ struct ContentView: View {
         formatter.doesRelativeDateFormatting = true
         return formatter
     }()
+
+    // MARK: 读取中（可取消）
+
+    private var readingOverlay: some View {
+        VStack(spacing: 16) {
+            ProgressView().controlSize(.large)
+            Text("正在读取健康数据…")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            Button(role: .cancel) {
+                model.cancelReading()
+            } label: {
+                Text("取消").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.glass)
+        }
+        .padding(24)
+        .frame(maxWidth: 240)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
+    }
 
     // MARK: 大导出确认弹层
 

@@ -2,7 +2,8 @@
 //  LargeExportProgressTests.swift
 //  ExporterTests
 //
-//  大导出确认按每个指标的进度判断（06），以及取消估算时停止查询、迟到结果只结束一次（07）。
+//  大导出确认按每个指标的进度判断，缺进度指标先探测（06 / Ato 616），
+//  取消时停止查询、迟到结果只结束一次、取消后重开不重叠（07 / Sol 618）。
 //  查询全部走注入的假引擎，不读真实健康数据；进度与设置用独立的 UserDefaults suite。
 //
 
@@ -13,7 +14,8 @@ import Testing
 
 // MARK: - 测试替身
 
-/// 假查询引擎：按类型标识决定立即返回、失败或一直阻塞；记录启动与停止，并可在之后手动补发（迟到）回调。
+/// 假查询引擎：按查询决定立即返回、失败或一直阻塞；记录启动与停止，并可在之后手动补发（迟到）回调。
+/// 可让前若干个查询在登记启动后、返回停止动作前挂起（模拟查询已发出但还没拿到停止句柄的窗口）。
 final class FakeQueryEngine: @unchecked Sendable {
     enum Reply {
         case samples([HKSample])
@@ -25,23 +27,38 @@ final class FakeQueryEngine: @unchecked Sendable {
         let id: Int
         let identifier: String
         let anchored: Bool
+        let limit: Int
+        let sortKey: String?
+        let ascending: Bool?
+        let anchor: HKQueryAnchor?
+
+        var isProbe: Bool { !anchored && limit == 1 }
     }
 
     private let lock = NSLock()
-    private var reply: @Sendable (String) -> Reply
+    private var reply: @Sendable (Call) -> Reply
     private var _calls: [Call] = []
-    private var _stopped: Set<Int> = []
+    private var _stopCounts: [Int: Int] = [:]
     private var completions: [Int: @Sendable (Result<[HKSample], Error>) -> Void] = [:]
+    private let holdFirst: Int
+    private let hold = DispatchSemaphore(value: 0)
 
-    init(reply: @escaping @Sendable (String) -> Reply) {
+    init(holdFirst: Int = 0, reply: @escaping @Sendable (Call) -> Reply) {
+        self.holdFirst = holdFirst
         self.reply = reply
     }
 
     var calls: [Call] { lock.withLock { _calls } }
-    var stopped: Set<Int> { lock.withLock { _stopped } }
+    var stopped: Set<Int> { lock.withLock { Set(_stopCounts.keys) } }
+    var stopCounts: [Int: Int] { lock.withLock { _stopCounts } }
 
-    func setReply(_ reply: @escaping @Sendable (String) -> Reply) {
+    func setReply(_ reply: @escaping @Sendable (Call) -> Reply) {
         lock.withLock { self.reply = reply }
+    }
+
+    /// 放行挂起在启动中的查询。
+    func releaseHeld() {
+        for _ in 0..<holdFirst { hold.signal() }
     }
 
     /// 补发某次查询的回调（模拟停止后系统仍迟到回调，或重复回调）。
@@ -52,24 +69,28 @@ final class FakeQueryEngine: @unchecked Sendable {
 
     var engine: HealthQueryEngine {
         HealthQueryEngine(
-            sampleQuery: { type, _, _, _, completion in
-                self.start(type, anchored: false) { completion($0) }
+            sampleQuery: { type, _, limit, sort, completion in
+                self.start(type, anchored: false, limit: limit, sort: sort, anchor: nil) { completion($0) }
             },
-            anchoredQuery: { type, _, _, completion in
-                self.start(type, anchored: true) { result in
+            anchoredQuery: { type, _, anchor, completion in
+                self.start(type, anchored: true, limit: HKObjectQueryNoLimit, sort: [], anchor: anchor) { result in
                     completion(result.map { ($0, HKQueryAnchor(fromValue: 42)) })
                 }
             })
     }
 
-    private func start(_ type: HKSampleType, anchored: Bool,
+    private func start(_ type: HKSampleType, anchored: Bool, limit: Int, sort: [NSSortDescriptor],
+                       anchor: HKQueryAnchor?,
                        completion: @escaping @Sendable (Result<[HKSample], Error>) -> Void) -> HealthQueryStop {
         let (id, reply) = lock.withLock { () -> (Int, Reply) in
             let id = _calls.count
-            _calls.append(Call(id: id, identifier: type.identifier, anchored: anchored))
+            let call = Call(id: id, identifier: type.identifier, anchored: anchored, limit: limit,
+                            sortKey: sort.first?.key, ascending: sort.first?.ascending, anchor: anchor)
+            _calls.append(call)
             completions[id] = completion
-            return (id, self.reply(type.identifier))
+            return (id, self.reply(call))
         }
+        if id < holdFirst { hold.wait() }
         switch reply {
         case .samples(let samples):
             let box = UncheckedBox(samples)
@@ -81,7 +102,7 @@ final class FakeQueryEngine: @unchecked Sendable {
         }
         return { [weak self] in
             guard let self else { return }
-            self.lock.withLock { _ = self._stopped.insert(id) }
+            self.lock.withLock { self._stopCounts[id, default: 0] += 1 }
         }
     }
 }
@@ -93,10 +114,19 @@ private struct UncheckedBox<T>: @unchecked Sendable {
 
 private func metric(_ raw: String) -> HealthMetric { HealthMetric(rawValue: raw)! }
 
+private func identifier(_ raw: String) -> String {
+    "HKQuantityTypeIdentifier" + raw.prefix(1).uppercased() + raw.dropFirst()
+}
+
 private func quantitySample(_ raw: String, unit: HKUnit, value: Double, at date: Date) -> HKSample {
-    HKQuantitySample(type: HKQuantityType(HKQuantityTypeIdentifier(rawValue: "HKQuantityTypeIdentifier" + raw.prefix(1).uppercased() + raw.dropFirst())),
+    HKQuantitySample(type: HKQuantityType(HKQuantityTypeIdentifier(rawValue: identifier(raw))),
                      quantity: HKQuantity(unit: unit, doubleValue: value), start: date, end: date)
 }
+
+private let heartUnit = HKUnit.count().unitDivided(by: .minute())
+private let yearsAgo = Date().addingTimeInterval(-700 * 86_400)
+
+private func oldHeart() -> HKSample { quantitySample("heartRate", unit: heartUnit, value: 60, at: yearsAgo) }
 
 /// 独立的设置 / 进度存储，测试结束时清掉。
 @MainActor
@@ -108,7 +138,8 @@ private final class Harness {
     let fake: FakeQueryEngine
     let model: ExportModel
 
-    init(selected: [HealthMetric], reply: @escaping @Sendable (String) -> FakeQueryEngine.Reply) {
+    init(selected: [HealthMetric], holdFirst: Int = 0,
+         reply: @escaping @Sendable (FakeQueryEngine.Call) -> FakeQueryEngine.Reply) {
         defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
         anchors = AnchorStore(defaults: defaults)
@@ -116,7 +147,7 @@ private final class Harness {
         settings.selectedMetrics = Set(selected)
         settings.mode = .incremental
         settings.largeExportThresholdDays = 3
-        fake = FakeQueryEngine(reply: reply)
+        fake = FakeQueryEngine(holdFirst: holdFirst, reply: reply)
         let health = HealthKitManager(anchorStore: anchors,
                                       backgroundAnchorStore: AnchorStore(defaults: defaults, keyPrefix: "backgroundAnchor"),
                                       queryEngine: fake.engine)
@@ -132,6 +163,24 @@ private final class Harness {
     func saveProgress(_ metric: HealthMetric, at date: Date) {
         anchors.save(HKQueryAnchor(fromValue: 7), for: metric, readAt: date)
     }
+
+    /// 旧版本的进度：只有 anchor，没有时间。
+    func saveLegacyAnchor(_ metric: HealthMetric, value: Int) throws {
+        let data = try NSKeyedArchiver.archivedData(withRootObject: HKQueryAnchor(fromValue: value),
+                                                    requiringSecureCoding: true)
+        defaults.set(data, forKey: "anchor.\(metric.rawValue)")
+    }
+
+    /// 日期段模式，跨度 1 天（不超过阈值）。
+    func useShortRange() {
+        settings.mode = .range
+        settings.rangeEnd = Date()
+        settings.rangeStart = settings.rangeEnd.addingTimeInterval(-86_400)
+    }
+
+    func finished() async {
+        await waitUntil { !self.model.isWorking }
+    }
 }
 
 @MainActor
@@ -143,12 +192,12 @@ private func waitUntil(timeout: Duration = .seconds(30), _ condition: () -> Bool
     }
 }
 
-private let heartUnit = HKUnit.count().unitDivided(by: .minute())
+private let thirteen = Array(HealthMetric.registered.filter { $0.kind == .quantity }.prefix(13))
 
-// MARK: - 06 按指标进度判断大导出
+// MARK: - 06 进度状态与判断规则
 
 @MainActor
-struct LargeExportProgressTests {
+struct LargeExportPlanTests {
     private func snapshot(_ mode: SyncMode = .incremental, days: Int = 3) -> ExportModel.ExportSnapshot {
         let now = Date()
         return .init(mode: mode, rangeStart: now.addingTimeInterval(-86_400), rangeEnd: now,
@@ -161,50 +210,50 @@ struct LargeExportProgressTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = AnchorStore(defaults: defaults)
         let readAt = Date(timeIntervalSince1970: 1_800_000_000)
-        #expect(store.progressDate(for: metric("stepCount")) == nil)
+        #expect(store.progress(for: metric("stepCount")) == .none)
         let archived = try NSKeyedArchiver.archivedData(withRootObject: HKQueryAnchor(fromValue: 3),
                                                         requiringSecureCoding: true)
         store.saveArchivedAnchor(archived, for: metric("stepCount"), readAt: readAt)
+        #expect(store.progress(for: metric("stepCount")) == .dated(readAt))
         #expect(store.progressDate(for: metric("stepCount")) == readAt)
         store.reset(metric("stepCount"))
-        #expect(store.progressDate(for: metric("stepCount")) == nil)
+        #expect(store.progress(for: metric("stepCount")) == .none)
     }
 
-    /// 解档失败的进度和旧版本只有 anchor 没有时间的进度都不算有效进度。
-    @Test func corruptOrUndatedAnchorHasNoProgress() throws {
-        let suite = "test.exporter.anchorCorrupt.\(UUID().uuidString)"
+    /// 解档失败 = 没有可用进度；旧版本只有 anchor 没有时间 = 进度有效、时间未知。
+    @Test func corruptAndLegacyAnchorStates() throws {
+        let suite = "test.exporter.anchorStates.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = AnchorStore(defaults: defaults)
         defaults.set(Data("not an archive".utf8), forKey: "anchor.heartRate")
         defaults.set(Date(), forKey: "anchorDate.heartRate")
-        #expect(store.anchor(for: metric("heartRate")) == nil)
-        #expect(store.progressDate(for: metric("heartRate")) == nil)
+        #expect(store.progress(for: metric("heartRate")) == .none)
 
         defaults.set(try NSKeyedArchiver.archivedData(withRootObject: HKQueryAnchor(fromValue: 3),
                                                       requiringSecureCoding: true), forKey: "anchor.stepCount")
-        #expect(store.anchor(for: metric("stepCount")) != nil)
-        #expect(store.progressDate(for: metric("stepCount")) == nil)
+        #expect(store.anchor(for: metric("stepCount")) == HKQueryAnchor(fromValue: 3))
+        #expect(store.progress(for: metric("stepCount")) == .undated)
 
         let health = HealthKitManager(anchorStore: store)
-        #expect(health.progressDates(for: [metric("heartRate"), metric("stepCount")]).isEmpty)
+        #expect(health.progress(for: [metric("heartRate"), metric("stepCount")])
+                == [metric("heartRate"): .none, metric("stepCount"): .undated])
     }
 
-    /// 新加的指标没有进度：不能按其他指标的新进度直接放行，而是记下来读完再判断。
-    @Test func newlyAddedMetricIsFlaggedForHistoryCheck() {
+    @Test func newlyAddedMetricIsFlaggedForProbe() {
         let now = Date()
         let plan = ExportModel.exportPlan(snapshot: snapshot(), metrics: [metric("stepCount"), metric("heartRate")],
-                                          progress: [metric("stepCount"): now.addingTimeInterval(-3600)], now: now)
+                                          progress: [metric("stepCount"): .dated(now.addingTimeInterval(-3600)),
+                                                     metric("heartRate"): .none], now: now)
         #expect(plan == .direct(unprogressed: [metric("heartRate")]))
     }
 
-    /// 久未选中的指标进度很旧：按最旧的进度判断，弹确认。
     @Test func longUnselectedMetricUsesOldestProgress() {
         let now = Date()
         let plan = ExportModel.exportPlan(
             snapshot: snapshot(), metrics: [metric("stepCount"), metric("heartRate")],
-            progress: [metric("stepCount"): now.addingTimeInterval(-3600),
-                       metric("heartRate"): now.addingTimeInterval(-40 * 86_400)], now: now)
+            progress: [metric("stepCount"): .dated(now.addingTimeInterval(-3600)),
+                       metric("heartRate"): .dated(now.addingTimeInterval(-40 * 86_400))], now: now)
         guard case .confirm(let text) = plan else {
             Issue.record("久未选中的指标应弹确认，实际 \(plan)")
             return
@@ -212,20 +261,52 @@ struct LargeExportProgressTests {
         #expect(text.contains("约 40 天"))
     }
 
-    /// 所选指标都没有有效进度（首次、全部损坏）：按全部历史提示。
-    @Test func noValidProgressPromptsFullHistory() {
+    /// 真正的首次（没有任何 anchor）：读取会从头开始，说明全部历史。
+    @Test func noUsableProgressPromptsFullHistory() {
         let plan = ExportModel.exportPlan(snapshot: snapshot(), metrics: [metric("heartRate")],
                                           progress: [:], now: Date())
-        #expect(plan == .confirm(spanText: "所选指标尚未同步过，本次将导出全部历史数据，可能较多。"))
+        #expect(plan == .confirm(spanText: ExportModel.noProgressText))
+        #expect(ExportModel.noProgressText.contains("全部历史"))
+    }
+
+    /// 旧版无时间的 anchor：不说「尚未同步」或「全部历史」，只说时间未知、增量可能较多。
+    @Test func legacyUndatedAnchorUsesNeutralWording() {
+        let now = Date()
+        let mixed = ExportModel.exportPlan(
+            snapshot: snapshot(), metrics: [metric("stepCount"), metric("heartRate")],
+            progress: [metric("stepCount"): .undated, metric("heartRate"): .dated(now.addingTimeInterval(-3600))],
+            now: now)
+        #expect(mixed == .confirm(spanText: "部分指标无法确定上次同步时间，本次增量可能较多。"))
+        let allLegacy = ExportModel.exportPlan(snapshot: snapshot(), metrics: [metric("stepCount")],
+                                               progress: [metric("stepCount"): .undated], now: now)
+        guard case .confirm(let text) = allLegacy else {
+            Issue.record("旧版进度应弹确认，实际 \(allLegacy)")
+            return
+        }
+        #expect(text == "所选指标无法确定上次同步时间，本次增量可能较多。")
+        #expect(!text.contains("尚未同步") && !text.contains("全部历史"))
     }
 
     @Test func recentProgressAndShortRangeExportDirectly() {
         let now = Date()
         #expect(ExportModel.exportPlan(snapshot: snapshot(), metrics: [metric("stepCount")],
-                                       progress: [metric("stepCount"): now.addingTimeInterval(-86_400)], now: now)
+                                       progress: [metric("stepCount"): .dated(now.addingTimeInterval(-86_400))], now: now)
                 == .direct(unprogressed: []))
         #expect(ExportModel.exportPlan(snapshot: snapshot(.range), metrics: [metric("stepCount")],
                                        progress: [:], now: now) == .direct(unprogressed: []))
+    }
+
+    @Test func probeResultsFlagOldDataAndFailuresOnly() {
+        let now = Date()
+        let results: [HealthMetric: HealthKitManager.OldestProbe] = [
+            metric("heartRate"): .oldest(now.addingTimeInterval(-700 * 86_400)),
+            metric("stepCount"): .oldest(now.addingTimeInterval(-86_400)),
+            metric("activeEnergyBurned"): .empty,
+            metric("bodyMass"): .failed,
+        ]
+        let flagged = ExportModel.probeFlagged(results, thresholdDays: 3, now: now)
+        #expect(flagged.old == [metric("heartRate")])
+        #expect(flagged.unknown == [metric("bodyMass")])
     }
 
     @Test func unprogressedHistoryOnlyCountsOldDataOfUnprogressedMetrics() {
@@ -241,33 +322,128 @@ struct LargeExportProgressTests {
         #expect(ExportModel.unprogressedHistory(in: samples, unprogressed: [metric("stepCount")],
                                                 thresholdDays: 3, now: now) == [metric("stepCount")])
     }
+}
 
-    /// 刚完成步数增量后加入心率：读到多年前的心率时弹确认（条数已知），不直接生成文件、不提交进度；取消后仍不提交。
-    @Test func newlyAddedMetricWithHistoryPromptsAndCancelCommitsNothing() async {
-        let now = Date()
-        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { identifier in
-            if identifier == HKQuantityTypeIdentifier.heartRate.rawValue {
-                return .samples([quantitySample("heartRate", unit: heartUnit, value: 60, at: now.addingTimeInterval(-700 * 86_400))])
-            }
-            return .samples([quantitySample("stepCount", unit: .count(), value: 10, at: now.addingTimeInterval(-3600))])
+// MARK: - 06 流程：先探测、读后兜底、全部跳过
+
+@MainActor
+struct LargeExportProgressTests {
+    /// 刚同步过步数，新加有多年数据的心率：只做 limit 1 的升序探测，就在完整读取前弹确认。
+    @Test func newMetricWithYearsOfDataPromptsBeforeFullRead() async {
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
+            if call.anchored { return .block }   // 完整读取（估算）一直不返回
+            return call.identifier == identifier("heartRate") ? .samples([oldHeart()]) : .samples([])
         }
         defer { h.cleanUp() }
-        let stepProgress = now.addingTimeInterval(-3600)
+        let stepProgress = Date().addingTimeInterval(-3600)
         h.saveProgress(metric("stepCount"), at: stepProgress)
 
         h.model.startExport()
-        #expect(h.model.confirm == nil, "步数进度很新，不应在读取前弹确认")
-        #expect(h.model.isWorking)
+        #expect(h.model.isReading)
         await waitUntil { h.model.confirm != nil || !h.model.isWorking }
-        let confirm = h.model.confirm
-        #expect(confirm?.estimatedCount == 2)
-        #expect(confirm?.spanText.contains("心率") == true)
+        #expect(h.model.confirm?.spanText.contains("心率") == true)
+        #expect(h.model.confirm?.estimatedCount == nil, "确认出现时完整读取尚未完成")
+        let first = h.fake.calls.first
+        #expect(first?.identifier == identifier("heartRate"))
+        #expect(first?.anchored == false)
+        #expect(first?.limit == 1)
+        #expect(first?.sortKey == HKSampleSortIdentifierStartDate)
+        #expect(first?.ascending == true)
+        #expect(h.fake.calls.filter(\.isProbe).count == 1, "有进度的步数不探测")
+
+        await h.finished()
+        h.model.confirmCancel()
+        await waitUntil { h.fake.stopped.count == h.fake.calls.filter(\.anchored).count }
+        #expect(h.anchors.progress(for: metric("heartRate")) == .none)
+        #expect(h.anchors.progressDate(for: metric("stepCount")) == stepProgress)
+        #expect(h.settings.lastSyncDate == nil)
         #expect(h.model.exportFileURL == nil)
-        #expect(!h.model.showPreview)
+    }
+
+    /// 新加但没有数据（或未授权读到空）的指标：不提示，直接导出并提交。
+    @Test func newMetricWithNoDataDoesNotPrompt() async {
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { _ in .samples([]) }
+        defer { h.cleanUp() }
+        h.saveProgress(metric("stepCount"), at: Date().addingTimeInterval(-3600))
+
+        h.model.startExport()
+        await waitUntil { h.model.showPreview || h.model.confirm != nil || h.model.errorMessage != nil }
+        #expect(h.model.confirm == nil)
+        #expect(h.model.showPreview)
+        #expect(h.fake.calls.contains { $0.isProbe && $0.identifier == identifier("heartRate") })
+        #expect(h.anchors.progressDate(for: metric("heartRate")) != nil)
+    }
+
+    /// 有进度的、新加有旧数据的、新加没数据的混在一起：只为有旧数据的那项提示。
+    @Test func mixedSelectionPromptsForOldNewMetric() async {
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate"), metric("activeEnergyBurned")]) { call in
+            if call.anchored { return .block }
+            return call.identifier == identifier("heartRate") ? .samples([oldHeart()]) : .samples([])
+        }
+        defer { h.cleanUp() }
+        h.saveProgress(metric("stepCount"), at: Date().addingTimeInterval(-3600))
+
+        h.model.startExport()
+        await waitUntil { h.model.confirm != nil || !h.model.isWorking }
+        let text = h.model.confirm?.spanText ?? ""
+        #expect(text.contains("心率"))
+        #expect(!text.contains(metric("activeEnergyBurned").displayName))
+        #expect(h.fake.calls.filter(\.isProbe).count == 2)
+        await h.finished()
+        h.model.confirmCancel()
+    }
+
+    /// 探测出错（非授权类）：范围未知，按需确认处理。
+    @Test func probeErrorPrompts() async {
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
+            if call.anchored { return .block }
+            return .failure(HKError(.errorDatabaseInaccessible))
+        }
+        defer { h.cleanUp() }
+        h.saveProgress(metric("stepCount"), at: Date().addingTimeInterval(-3600))
+
+        h.model.startExport()
+        await waitUntil { h.model.confirm != nil || !h.model.isWorking }
+        #expect(h.model.confirm?.spanText.contains("无法确认「心率」的数据范围") == true)
+        await h.finished()
+        h.model.confirmCancel()
+    }
+
+    /// 探测遇到授权未决：与读取时一样视为读不到（空），不提示。
+    @Test func probeAuthorizationErrorCountsAsEmpty() async {
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
+            call.identifier == identifier("heartRate") ? .failure(HKError(.errorAuthorizationNotDetermined)) : .samples([])
+        }
+        defer { h.cleanUp() }
+        h.saveProgress(metric("stepCount"), at: Date().addingTimeInterval(-3600))
+
+        h.model.startExport()
+        await waitUntil { h.model.showPreview || h.model.confirm != nil || h.model.errorMessage != nil }
+        #expect(h.model.confirm == nil)
+        #expect(h.model.showPreview)
+    }
+
+    /// 兜底：探测为空，但读取时已有补录的多年数据 → 读后改弹确认（条数已知），不写文件、不提交；取消后仍不提交。
+    @Test func postReadCheckCatchesBackfillAfterProbe() async {
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
+            guard call.anchored else { return .samples([]) }
+            return call.identifier == identifier("heartRate")
+                ? .samples([oldHeart()])
+                : .samples([quantitySample("stepCount", unit: .count(), value: 10, at: Date())])
+        }
+        defer { h.cleanUp() }
+        let stepProgress = Date().addingTimeInterval(-3600)
+        h.saveProgress(metric("stepCount"), at: stepProgress)
+
+        h.model.startExport()
+        await waitUntil { h.model.confirm != nil || !h.model.isWorking }
+        #expect(h.model.confirm?.estimatedCount == 2)
+        #expect(h.model.confirm?.spanText.contains("心率") == true)
+        #expect(h.model.exportFileURL == nil)
+        await h.finished()
 
         h.model.confirmCancel()
-        #expect(h.model.confirm == nil)
-        #expect(h.anchors.progressDate(for: metric("heartRate")) == nil)
+        #expect(h.anchors.progress(for: metric("heartRate")) == .none)
         #expect(h.anchors.progressDate(for: metric("stepCount")) == stepProgress)
         #expect(h.settings.lastSyncDate == nil)
         #expect(h.model.exportFileURL == nil)
@@ -276,18 +452,15 @@ struct LargeExportProgressTests {
     /// 确认「继续全部」后才提交：每个指标记下自己的进度时间。
     @Test func continueAllRecordsPerMetricProgressTime() async {
         let now = Date()
-        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { identifier in
-            if identifier == HKQuantityTypeIdentifier.heartRate.rawValue {
-                return .samples([quantitySample("heartRate", unit: heartUnit, value: 60, at: now.addingTimeInterval(-700 * 86_400))])
-            }
-            return .samples([])
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
+            call.identifier == identifier("heartRate") ? .samples([oldHeart()]) : .samples([])
         }
         defer { h.cleanUp() }
         h.saveProgress(metric("stepCount"), at: now.addingTimeInterval(-3600))
 
         h.model.startExport()
-        await waitUntil { h.model.confirm?.estimatedCount != nil || !h.model.isWorking }
-        await waitUntil { !h.model.isWorking }
+        await waitUntil { h.model.confirm?.estimatedCount != nil }
+        await h.finished()
         let started = Date()
         h.model.confirmContinueAll()
         await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
@@ -300,57 +473,49 @@ struct LargeExportProgressTests {
         #expect(h.settings.lastSyncDate != nil)
     }
 
-    /// 选「仅最近」：按日期段读取，不推进任何进度，也不刷新上次同步。
+    /// 选「仅最近」：用同一批指标按日期段读取，不推进任何进度，也不刷新上次同步。
     @Test func recentOnlyCommitsNoProgress() async {
-        let now = Date()
-        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { identifier in
-            if identifier == HKQuantityTypeIdentifier.heartRate.rawValue {
-                return .samples([quantitySample("heartRate", unit: heartUnit, value: 60, at: now.addingTimeInterval(-700 * 86_400))])
-            }
-            return .samples([])
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { call in
+            call.identifier == identifier("heartRate") ? .samples([oldHeart()]) : .samples([])
         }
         defer { h.cleanUp() }
-        let stepProgress = now.addingTimeInterval(-3600)
+        let stepProgress = Date().addingTimeInterval(-3600)
         h.saveProgress(metric("stepCount"), at: stepProgress)
 
         h.model.startExport()
-        await waitUntil { h.model.confirm?.estimatedCount != nil || !h.model.isWorking }
-        await waitUntil { !h.model.isWorking }
-        #expect(h.model.confirm != nil)
-        let anchoredCalls = h.fake.calls.count
+        await waitUntil { h.model.confirm?.estimatedCount != nil }
+        await h.finished()
+        let before = h.fake.calls.count
+        h.settings.selectedMetrics = [metric("bodyMass")]   // 弹层期间改选择不影响这次导出
         h.model.confirmRecentOnly()
         await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
         #expect(h.model.showPreview)
-        #expect(h.fake.calls.dropFirst(anchoredCalls).allSatisfy { !$0.anchored }, "仅最近应走日期段查询")
-        #expect(h.anchors.progressDate(for: metric("heartRate")) == nil)
+        let recent = Array(h.fake.calls.dropFirst(before))
+        #expect(recent.allSatisfy { !$0.anchored && $0.limit == HKObjectQueryNoLimit }, "仅最近应走日期段查询")
+        #expect(Set(recent.map(\.identifier)) == [identifier("stepCount"), identifier("heartRate")])
+        #expect(h.anchors.progress(for: metric("heartRate")) == .none)
         #expect(h.anchors.progressDate(for: metric("stepCount")) == stepProgress)
         #expect(h.settings.lastSyncDate == nil)
     }
 
-    /// 全部指标都被跳过：不生成文件、不报成功、不刷新上次同步，原进度不变。
-    @Test func allSkippedRunReportsNoSuccess() async {
-        let now = Date()
-        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { _ in
-            .failure(HKError(.errorAuthorizationNotDetermined))
-        }
+    /// 旧版无时间的 anchor 仍被实际读取使用（只读其后新增），提示不宣称从未同步或重导全部。
+    @Test func legacyAnchorIsStillUsedByTheRead() async throws {
+        let h = Harness(selected: [metric("stepCount")]) { _ in .samples([]) }
         defer { h.cleanUp() }
-        let progress = now.addingTimeInterval(-3600)
-        h.saveProgress(metric("stepCount"), at: progress)
-        h.saveProgress(metric("heartRate"), at: progress)
+        try h.saveLegacyAnchor(metric("stepCount"), value: 3)
 
         h.model.startExport()
-        #expect(h.model.confirm == nil)
-        await waitUntil { !h.model.isWorking }
-        #expect(h.model.errorMessage?.contains("没有更新同步进度") == true)
-        #expect(h.model.statusMessage == nil)
-        #expect(!h.model.showPreview)
-        #expect(h.model.exportFileURL == nil)
-        #expect(h.settings.lastSyncDate == nil)
-        #expect(h.anchors.progressDate(for: metric("stepCount")) == progress)
-        #expect(h.anchors.progressDate(for: metric("heartRate")) == progress)
+        let text = h.model.confirm?.spanText ?? ""
+        #expect(text.contains("无法确定上次同步时间"))
+        #expect(!text.contains("尚未同步") && !text.contains("全部历史"))
+        await waitUntil { h.model.confirm?.estimatedCount != nil }
+        let read = h.fake.calls.first { $0.anchored }
+        #expect(read?.anchor == HKQueryAnchor(fromValue: 3), "实际查询应带上旧 anchor")
+        #expect(!h.fake.calls.contains { $0.isProbe }, "有旧 anchor 的指标不探测")
+        h.model.confirmCancel()
     }
 
-    /// 进度损坏的指标按全部历史提示：只选它时在读取前就弹确认。
+    /// 进度损坏、只选这一项：没有可用进度，读取前就按全部历史提示。
     @Test func corruptAnchorPromptsBeforeReading() async {
         let h = Harness(selected: [metric("heartRate")]) { _ in .block }
         defer { h.cleanUp() }
@@ -358,9 +523,131 @@ struct LargeExportProgressTests {
         h.defaults.set(Date(), forKey: "anchorDate.heartRate")
 
         h.model.startExport()
-        #expect(h.model.confirm?.spanText == "所选指标尚未同步过，本次将导出全部历史数据，可能较多。")
+        #expect(h.model.confirm?.spanText == ExportModel.noProgressText)
+        await waitUntil { !h.fake.calls.isEmpty }
         h.model.confirmCancel()
         await waitUntil { h.fake.stopped.count == h.fake.calls.count }
+    }
+
+    /// 探测期间取消（含 12 项并行窗口）：不启动第 13 项探测，不读取、不写文件、不提交。
+    @Test func cancelDuringProbeWritesNothing() async throws {
+        let h = Harness(selected: thirteen + [metric("heartRate")]) { _ in .block }
+        defer { h.cleanUp() }
+        let progress = Date().addingTimeInterval(-3600)
+        h.saveProgress(metric("heartRate"), at: progress)
+
+        h.model.startExport()
+        await waitUntil { h.fake.calls.count >= 12 }
+        #expect(h.fake.calls.count == 12)
+        #expect(h.fake.calls.allSatisfy { $0.isProbe })
+        h.model.cancelReading()
+        await h.finished()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.fake.calls.count == 12)
+        #expect(h.fake.stopped == Set(0..<12))
+        #expect(!h.model.isReading)
+        #expect(h.model.confirm == nil)
+        #expect(h.model.errorMessage == nil)
+        #expect(h.model.statusMessage == "已取消读取，没有生成文件。")
+        #expect(h.model.exportFileURL == nil)
+        #expect(h.anchors.progressDate(for: metric("heartRate")) == progress)
+        #expect(h.settings.lastSyncDate == nil)
+    }
+
+    /// 完整读取期间取消：已启动的查询停止，之后不再启动查询，不写文件、不提交、不改上次同步。
+    @Test func cancelDuringFullReadWritesNothing() async throws {
+        let h = Harness(selected: thirteen) { _ in .block }
+        defer { h.cleanUp() }
+        let progress = Date().addingTimeInterval(-3600)
+        for m in thirteen { h.saveProgress(m, at: progress) }
+
+        h.model.startExport()
+        #expect(h.model.confirm == nil)
+        await waitUntil { h.fake.calls.count >= 12 }
+        #expect(h.fake.calls.allSatisfy { $0.anchored })
+        h.model.cancelReading()
+        await h.finished()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.fake.calls.count == 12)
+        #expect(h.fake.stopped == Set(0..<12))
+        #expect(h.model.errorMessage == nil)
+        #expect(!h.model.showPreview)
+        #expect(h.model.exportFileURL == nil)
+        #expect(h.settings.lastSyncDate == nil)
+        #expect(thirteen.allSatisfy { h.anchors.progressDate(for: $0) == progress })
+    }
+
+    /// 全部跳过：不生成文件、不报成功、不刷新上次同步；上一次成功的状态提示被清掉。
+    @Test func allSkippedAfterSuccessClearsStatusAndCommitsNothing() async {
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { _ in .samples([]) }
+        defer { h.cleanUp() }
+        for m in [metric("stepCount"), metric("heartRate")] { h.saveProgress(m, at: Date().addingTimeInterval(-3600)) }
+
+        h.model.startExport()
+        await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
+        #expect(h.model.statusMessage?.hasPrefix("读取到") == true)
+        let firstFile = h.model.exportFileURL
+        let lastSync = h.settings.lastSyncDate
+        let progress = h.anchors.progressDate(for: metric("stepCount"))
+        h.model.showPreview = false
+
+        h.fake.setReply { _ in .failure(HKError(.errorAuthorizationNotDetermined)) }
+        h.model.startExport()
+        await h.finished()
+        #expect(h.model.errorMessage == "所选指标都无法读取（可能未授权），没有生成文件，也没有更新同步进度。")
+        #expect(h.model.statusMessage == nil, "不能还显示上一次的成功")
+        #expect(!h.model.showPreview)
+        #expect(h.model.exportFileURL == firstFile)
+        #expect(h.settings.lastSyncDate == lastSync)
+        #expect(h.anchors.progressDate(for: metric("stepCount")) == progress)
+    }
+
+    /// 日期段模式全部跳过：同样不生成 0 条文件。
+    @Test func allSkippedDateRangeWritesNoFile() async {
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { _ in
+            .failure(HKError(.errorAuthorizationNotDetermined))
+        }
+        defer { h.cleanUp() }
+        h.useShortRange()
+
+        h.model.startExport()
+        #expect(h.model.confirm == nil)
+        await h.finished()
+        #expect(h.model.errorMessage == "所选指标都无法读取（可能未授权），没有生成文件。")
+        #expect(!h.model.showPreview)
+        #expect(h.model.exportFileURL == nil)
+    }
+
+    /// 「仅最近」全部跳过：同样不生成 0 条文件。
+    @Test func allSkippedRecentOnlyWritesNoFile() async {
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { _ in
+            .failure(HKError(.errorAuthorizationNotDetermined))
+        }
+        defer { h.cleanUp() }
+
+        h.model.startExport()
+        #expect(h.model.confirm?.spanText == ExportModel.noProgressText)
+        await waitUntil { h.model.confirm?.estimatedCount != nil }
+        h.model.confirmRecentOnly()
+        await h.finished()
+        #expect(h.model.errorMessage == "所选指标都无法读取（可能未授权），没有生成文件。")
+        #expect(!h.model.showPreview)
+        #expect(h.model.exportFileURL == nil)
+    }
+
+    /// 指标正常读取但没有数据：合法的空结果照常生成文件。
+    @Test func legitimateEmptyResultStillExports() async {
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { _ in .samples([]) }
+        defer { h.cleanUp() }
+        h.useShortRange()
+
+        h.model.startExport()
+        await waitUntil { h.model.showPreview || h.model.errorMessage != nil }
+        #expect(h.model.showPreview)
+        #expect(h.model.errorMessage == nil)
+        #expect(h.model.sampleCount == 0)
+        #expect(h.model.statusMessage == "读取到 0 条样本。")
+        #expect(h.model.exportFileURL != nil)
     }
 }
 
@@ -368,8 +655,6 @@ struct LargeExportProgressTests {
 
 @MainActor
 struct EstimateCancellationTests {
-    private static let thirteen = Array(HealthMetric.registered.filter { $0.kind == .quantity }.prefix(13))
-
     /// 阻塞前 12 项查询后取消：已启动的全部停止，第 13 项从未启动，读取以取消结束。
     @Test func cancelledFetchStopsStartedQueriesAndNeverStartsThirteenth() async throws {
         let fake = FakeQueryEngine { _ in .block }
@@ -377,7 +662,7 @@ struct EstimateCancellationTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let health = HealthKitManager(anchorStore: AnchorStore(defaults: defaults), queryEngine: fake.engine)
-        let metrics = Self.thirteen
+        let metrics = thirteen
         let task = Task { try await health.fetch(metrics: metrics, mode: .incremental, start: nil, end: nil) }
         await waitUntil { fake.calls.count >= 12 }
         #expect(fake.calls.count == 12)
@@ -394,6 +679,32 @@ struct EstimateCancellationTests {
             fake.deliver(call.id, .success([]))
             fake.deliver(call.id, .failure(HKError(.errorDatabaseInaccessible)))
         }
+    }
+
+    /// 探测：每项 limit 1、按开始时间升序；同样受 12 项窗口和取消约束。
+    @Test func probeUsesLimitOneAscendingWithinWindow() async throws {
+        let fake = FakeQueryEngine { _ in .block }
+        let health = HealthKitManager(queryEngine: fake.engine)
+        let metrics = thirteen
+        let task = Task { try await health.probeOldest(metrics) }
+        await waitUntil { fake.calls.count >= 12 }
+        #expect(fake.calls.count == 12)
+        #expect(fake.calls.allSatisfy {
+            !$0.anchored && $0.limit == 1 && $0.sortKey == HKSampleSortIdentifierStartDate && $0.ascending == true
+        })
+        task.cancel()
+        let result = await task.result
+        #expect(throws: CancellationError.self) { try result.get() }
+        #expect(fake.stopped == Set(0..<12))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(fake.calls.count == 12)
+    }
+
+    /// 逐对象类型走同一条安全的样本查询路径探测，不触发 NSException（真实 HealthKit，模拟器上未授权）。
+    @Test func perObjectTypesProbeOldestSafely() async throws {
+        let manager = HealthKitManager()
+        let results = try await manager.probeOldest([metric("visionPrescription"), metric("medicationDoseEvent")])
+        #expect(results.count == 2)
     }
 
     /// 逐对象授权类型的任何错误平时会被跳过；取消时必须以取消结束，不能当成「跳过」返回结果。
@@ -414,7 +725,7 @@ struct EstimateCancellationTests {
         let health = HealthKitManager(queryEngine: fake.engine)
         let task = Task {
             withUnsafeCurrentTask { $0?.cancel() }
-            return try await health.fetch(metrics: Self.thirteen, mode: .range, start: nil, end: nil)
+            return try await health.fetch(metrics: thirteen, mode: .range, start: nil, end: nil)
         }
         let result = await task.result
         #expect(throws: CancellationError.self) { try result.get() }
@@ -457,7 +768,7 @@ struct EstimateCancellationTests {
 
     /// 估算时取消：已启动的查询停止，第 13 项不再启动。
     @Test func confirmCancelStopsEstimateQueries() async throws {
-        let h = Harness(selected: Self.thirteen) { _ in .block }
+        let h = Harness(selected: thirteen) { _ in .block }
         defer { h.cleanUp() }
         h.model.startExport()
         #expect(h.model.confirm != nil)
@@ -473,33 +784,56 @@ struct EstimateCancellationTests {
         #expect(h.model.errorMessage == nil, "取消不是错误")
     }
 
-    /// 取消后重新估算：上一轮的迟到结果（含重复回调）不覆盖新结果，也不让弹层再结束一次。
+    /// 取消后立刻重新估算：上一轮的迟到结果（含重复回调）不覆盖新结果，也不让弹层再结束一次。
     @Test func lateResultsFromCancelledEstimateDoNotOverwriteNewer() async throws {
-        let now = Date()
-        let selected = [metric("stepCount"), metric("heartRate")]
-        let h = Harness(selected: selected) { _ in .block }
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")]) { _ in .block }
+        defer { h.cleanUp() }
+
+        h.model.startExport()
+        await waitUntil { h.fake.calls.count == 2 }
+        h.fake.setReply { _ in .samples([]) }
+        h.model.confirmCancel()
+        h.model.startExport()          // 不等旧查询停止，立刻重开
+        await waitUntil { h.model.confirm?.estimatedCount != nil }
+        #expect(h.model.confirm?.estimatedCount == 0)
+        #expect(h.fake.calls.count == 4)
+        #expect(h.fake.stopCounts == [0: 1, 1: 1])
+
+        let late = (0..<5).map { quantitySample("stepCount", unit: .count(), value: Double($0), at: Date()) }
+        for id in [0, 1] {
+            h.fake.deliver(id, .success(late))
+            h.fake.deliver(id, .success(late))
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(h.model.confirm?.estimatedCount == 0, "旧估算的迟到结果不应覆盖新结果")
+        #expect(h.model.errorMessage == nil)
+        h.model.confirmCancel()
+    }
+
+    /// 旧查询已登记启动、还没交回停止动作时取消并立刻重开（连续两次）：放行前新一轮不启动任何查询；
+    /// 放行后旧查询各停止一次，最后一轮正常完成。
+    @Test func restartAfterCancelWaitsForOldRoundToWindDown() async throws {
+        let h = Harness(selected: [metric("stepCount"), metric("heartRate")], holdFirst: 2) { call in
+            call.id < 2 ? .block : .samples([])
+        }
         defer { h.cleanUp() }
 
         h.model.startExport()
         await waitUntil { h.fake.calls.count == 2 }
         h.model.confirmCancel()
-        await waitUntil { h.fake.stopped.count == 2 }
-        let oldCalls = h.fake.calls
-
-        h.fake.setReply { _ in .samples([]) }
         h.model.startExport()
+        h.model.confirmCancel()
+        h.model.startExport()
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(h.fake.calls.count == 2, "旧一轮停止前不应启动新查询")
+        #expect(h.model.confirm?.estimatedCount == nil)
+
+        h.fake.releaseHeld()
         await waitUntil { h.model.confirm?.estimatedCount != nil }
         #expect(h.model.confirm?.estimatedCount == 0)
-        #expect(h.fake.calls.count == 4, "新一轮只在旧查询停止后启动")
-
-        let late = (0..<5).map { quantitySample("stepCount", unit: .count(), value: Double($0), at: now) }
-        for call in oldCalls {
-            h.fake.deliver(call.id, .success(late))
-            h.fake.deliver(call.id, .success(late))
-        }
         try await Task.sleep(for: .milliseconds(100))
-        #expect(h.model.confirm?.estimatedCount == 0, "旧估算的迟到结果不应覆盖新结果")
-        #expect(h.model.errorMessage == nil)
+        #expect(h.fake.calls.count == 4, "中间被取消的一轮不启动查询，只有最后一轮启动")
+        #expect(h.fake.stopCounts == [0: 1, 1: 1], "旧查询各停止且只停止一次")
         h.model.confirmCancel()
     }
 }

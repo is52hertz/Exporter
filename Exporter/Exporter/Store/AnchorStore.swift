@@ -27,11 +27,26 @@ nonisolated struct AnchorStore {
         return try? NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: data)
     }
 
-    /// 该指标有效进度对应的读取时间。anchor 缺失或解档失败、或旧版本只存了 anchor 没有时间时为 nil，
-    /// 调用方应按「从头读取全部历史」对待。
+    /// 该指标的进度状态。
+    enum Progress: Equatable {
+        /// 没有可用的 anchor（从未保存，或解档失败）：读取会从头开始。
+        case none
+        /// anchor 有效但没有记录时间（旧版本保存的）：读取仍从该 anchor 起，只是不知道上次同步是什么时候。
+        case undated
+        /// anchor 有效，带读取时间。
+        case dated(Date)
+    }
+
+    func progress(for metric: HealthMetric) -> Progress {
+        guard anchor(for: metric) != nil else { return .none }
+        if let date = defaults.object(forKey: dateKey(for: metric)) as? Date { return .dated(date) }
+        return .undated
+    }
+
+    /// 该指标有效进度对应的读取时间；没有可用 anchor 或没有记录时间时为 nil。
     func progressDate(for metric: HealthMetric) -> Date? {
-        guard anchor(for: metric) != nil else { return nil }
-        return defaults.object(forKey: dateKey(for: metric)) as? Date
+        if case .dated(let date) = progress(for: metric) { return date }
+        return nil
     }
 
     func save(_ anchor: HKQueryAnchor, for metric: HealthMetric, readAt date: Date = Date()) {

@@ -267,6 +267,58 @@ final class HealthKitManager {
         return samples?.first?.endDate
     }
 
+    /// 最早样本探测的结果。
+    nonisolated enum OldestProbe: Sendable, Equatable {
+        /// 没有数据，或未授权（读不到 = 空；逐对象类型的任何错误同读取时一样按跳过处理）。
+        case empty
+        case oldest(Date)
+        /// 其他错误：数据范围未知，调用方应按全部历史对待。
+        case failed
+    }
+
+    /// 探测各指标最早一条样本的时间（每项一次 limit 1 的查询，按开始时间升序）。
+    /// 与读取共用查询引擎和并发上限；取消时不再启动新探测，已启动的停止。
+    nonisolated func probeOldest(_ metrics: [HealthMetric]) async throws -> [HealthMetric: OldestProbe] {
+        guard isHealthDataAvailable else { throw HealthError.unavailable }
+        return try await withThrowingTaskGroup(of: (HealthMetric, OldestProbe).self) { group in
+            var nextIndex = 0
+            func submit(_ metric: HealthMetric, to group: inout ThrowingTaskGroup<(HealthMetric, OldestProbe), Error>) {
+                group.addTask { (metric, try await self.probeOldest(metric)) }
+            }
+            while nextIndex < min(Self.maxConcurrentQueries, metrics.count) {
+                try Task.checkCancellation()
+                submit(metrics[nextIndex], to: &group)
+                nextIndex += 1
+            }
+            var results: [HealthMetric: OldestProbe] = [:]
+            while let (metric, probe) = try await group.next() {
+                try Task.checkCancellation()
+                results[metric] = probe
+                if nextIndex < metrics.count {
+                    submit(metrics[nextIndex], to: &group)
+                    nextIndex += 1
+                }
+            }
+            return results
+        }
+    }
+
+    /// 单项最早样本探测。走与 probeLatest 相同的样本查询路径（逐对象类型也安全，不触发 NSException）。
+    private nonisolated func probeOldest(_ metric: HealthMetric) async throws -> OldestProbe {
+        guard let type = metric.sampleType else { return .empty }
+        let sort = [NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)]
+        do {
+            let samples = try await runSampleQuery(type, predicate: nil, limit: 1, sort: sort)
+            return samples.first.map { .oldest($0.startDate) } ?? .empty
+        } catch where Self.isCancellation(error) {
+            throw error
+        } catch where Self.shouldSkip(error, metric: metric) {
+            return .empty
+        } catch {
+            return .failed
+        }
+    }
+
     // MARK: 个人特征
 
     /// 读取个人特征（非样本）。逐项容错：未授权 / 未设置的项为 nil。
@@ -402,13 +454,11 @@ final class HealthKitManager {
         }
     }
 
-    /// 手动增量里各指标有效进度的读取时间；缺失、解档失败或没有时间的指标不在结果里。
-    nonisolated func progressDates(for metrics: [HealthMetric]) -> [HealthMetric: Date] {
-        var dates: [HealthMetric: Date] = [:]
-        for metric in metrics {
-            if let date = anchorStore.progressDate(for: metric) { dates[metric] = date }
-        }
-        return dates
+    /// 手动增量里各指标的进度状态（没有可用 anchor / 旧版无时间 / 带时间）。
+    nonisolated func progress(for metrics: [HealthMetric]) -> [HealthMetric: AnchorStore.Progress] {
+        var result: [HealthMetric: AnchorStore.Progress] = [:]
+        for metric in metrics { result[metric] = anchorStore.progress(for: metric) }
+        return result
     }
 
     // MARK: 增量查询
