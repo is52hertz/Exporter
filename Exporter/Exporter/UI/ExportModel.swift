@@ -37,7 +37,7 @@ final class ExportModel {
     private var readTask: Task<Void, Never>?
     private var readID: UUID?
     /// 仅供测试：每写完一块导出文件（参数为 .partial 暂存文件）在后台线程调用一次。
-    var afterArtifactChunk: (@Sendable (URL) -> Void)?
+    var afterArtifactChunk: (@Sendable (URL) throws -> Void)?
     var statusMessage: String?
     var errorMessage: String?
     var showPreview = false {
@@ -701,7 +701,7 @@ final class ExportModel {
                                                     profile: ExportProfile?,
                                                     replacing previousURL: URL?,
                                                     exportedAt: Date = Date(),
-                                                    afterChunk: (@Sendable (URL) -> Void)? = nil) async throws -> ExportArtifact {
+                                                    afterChunk: (@Sendable (URL) throws -> Void)? = nil) async throws -> ExportArtifact {
         let work = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             let document = ExportDocument(samples: samples, device: device,
@@ -744,7 +744,7 @@ final class ExportModel {
     /// 分块写入同目录的暂存文件，完成后改名为 fileURL。每块之后检查取消。
     /// 返回总字节数和开头最多 previewByteLimit + 1 字节（用于预览片段）。失败或取消时删除暂存文件。
     nonisolated private static func writeChunked(_ document: ExportDocument, to fileURL: URL,
-                                                 afterChunk: (@Sendable (URL) -> Void)?) throws -> (Int, Data) {
+                                                 afterChunk: (@Sendable (URL) throws -> Void)?) throws -> (Int, Data) {
         let fileManager = FileManager.default
         let partialURL = fileURL.appendingPathExtension("partial")
         // 与原先 data.write(to:options: .atomic) 一样使用默认文件保护级别。
@@ -763,7 +763,7 @@ final class ExportModel {
                 }
                 try handle.write(contentsOf: data)
                 byteCount += data.count
-                afterChunk?(partialURL)
+                try afterChunk?(partialURL)
                 try Task.checkCancellation()
             }
             try handle.close()

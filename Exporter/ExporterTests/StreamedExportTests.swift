@@ -259,6 +259,116 @@ struct StreamedExportCancellationTests {
     }
 }
 
+// MARK: - 写盘 / 改名失败
+
+/// 记下暂存文件，并在第一块写完后按需注入失败。
+final class ChunkFault: @unchecked Sendable {
+    enum Kind: CaseIterable { case writeFails, renameFails }
+    struct Injected: Error {}
+
+    private let lock = NSLock()
+    private let kind: Kind
+    private var _partialURL: URL?
+    private var _partialHadBytes = false
+
+    init(_ kind: Kind) { self.kind = kind }
+
+    var partialURL: URL? { lock.withLock { _partialURL } }
+    var partialHadBytes: Bool { lock.withLock { _partialHadBytes } }
+
+    func afterChunk(_ url: URL) throws {
+        let first = lock.withLock { () -> Bool in
+            guard _partialURL == nil else { return false }
+            _partialURL = url
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+            _partialHadBytes = size > 0
+            return true
+        }
+        guard first else { return }
+        switch kind {
+        case .writeFails:
+            // 第一块已写进暂存文件后写盘出错（同一 catch 路径）。
+            throw Injected()
+        case .renameFails:
+            // 正式文件名被占用：写完后改名失败。
+            try FileManager.default.createDirectory(at: url.deletingPathExtension(), withIntermediateDirectories: false)
+        }
+    }
+}
+
+struct StreamedExportFailureTests {
+    /// 中途写盘失败或改名失败：显示错误、删除暂存文件、不生成新文件、保留上一份文件和全部摘要、不提交进度。
+    @MainActor
+    @Test(arguments: ChunkFault.Kind.allCases)
+    func writeOrRenameFailureKeepsPreviousFileAndProgress(kind: ChunkFault.Kind) async throws {
+        let suite = "test.exporter.streamedFault.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let heart = try #require(HealthMetric(rawValue: "heartRate"))
+        let anchors = AnchorStore(defaults: defaults)
+        let settings = AppSettings(defaults: defaults)
+        settings.selectedMetrics = [heart]
+        settings.mode = .incremental
+        settings.largeExportThresholdDays = 3
+        anchors.save(HKQueryAnchor(fromValue: 7), for: heart, readAt: Date().addingTimeInterval(-3600))
+
+        let type = HKQuantityType(.heartRate)
+        let unit = HKUnit.count().unitDivided(by: .minute())
+        let now = Date()
+        let raw: [HKSample] = (0..<3000).map { index in
+            let date = now.addingTimeInterval(-Double(index))
+            return HKQuantitySample(type: type, quantity: HKQuantity(unit: unit, doubleValue: 60), start: date, end: date)
+        }
+        let fake = FakeQueryEngine { _ in .samples(raw) }
+        let health = HealthKitManager(anchorStore: anchors,
+                                      backgroundAnchorStore: AnchorStore(defaults: defaults, keyPrefix: "backgroundAnchor"),
+                                      queryEngine: fake.engine)
+        let model = ExportModel(settings: settings, health: health)
+        defer { if let url = model.exportFileURL { try? FileManager.default.removeItem(at: url) } }
+
+        func waitIdle() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+            while model.isWorking, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(!model.isWorking)
+        }
+
+        model.startExport()
+        try await waitIdle()
+        let firstFile = try #require(model.exportFileURL)
+        let firstBytes = try Data(contentsOf: firstFile)
+        let byteCount = model.exportByteCount
+        let sampleCount = model.sampleCount
+        let snippet = model.previewSnippet
+        let progress = anchors.progressDate(for: heart)
+        let lastSync = settings.lastSyncDate
+        #expect(progress != nil && lastSync != nil)
+        model.showPreview = false
+
+        let fault = ChunkFault(kind)
+        model.afterArtifactChunk = { try fault.afterChunk($0) }
+        model.startExport()
+        try await waitIdle()
+
+        let partial = try #require(fault.partialURL)
+        let target = partial.deletingPathExtension()
+        defer { try? FileManager.default.removeItem(at: target) }
+        #expect(fault.partialHadBytes, "失败前暂存文件已有内容")
+        #expect(!FileManager.default.fileExists(atPath: partial.path), "失败后删除 .partial")
+        var isDirectory: ObjCBool = false
+        let targetExists = FileManager.default.fileExists(atPath: target.path, isDirectory: &isDirectory)
+        #expect(kind == .renameFails ? (targetExists && isDirectory.boolValue) : !targetExists, "没有生成新的导出文件")
+        #expect(model.errorMessage != nil)
+        #expect(!model.showPreview)
+        #expect(model.exportFileURL == firstFile)
+        #expect(try Data(contentsOf: firstFile) == firstBytes, "上一份文件原样保留")
+        #expect(model.exportByteCount == byteCount)
+        #expect(model.sampleCount == sampleCount)
+        #expect(model.previewSnippet == snippet)
+        #expect(anchors.progressDate(for: heart) == progress, "不提交进度")
+        #expect(settings.lastSyncDate == lastSync)
+    }
+}
+
 // MARK: - main（cff79d3）JSONExporter 原实现拷贝，仅作对照
 
 private nonisolated enum LegacyJSONExporter {
