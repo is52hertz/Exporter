@@ -35,9 +35,10 @@ final class SettingsEditor {
     @ObservationIgnored private var lastNotificationEnableAttempt: UUID?
     @ObservationIgnored private let permissions: NotificationPermissions
 
-    init(settings: AppSettings, permissions: NotificationPermissions = .system) {
+    /// 默认参数在非隔离上下文求值，不能直接写 `.system`；传 nil 即用系统实现。
+    init(settings: AppSettings, permissions: NotificationPermissions? = nil) {
         self.settings = settings
-        self.permissions = permissions
+        self.permissions = permissions ?? .system
         draft = settings.makeSettingsDraft()
     }
 
