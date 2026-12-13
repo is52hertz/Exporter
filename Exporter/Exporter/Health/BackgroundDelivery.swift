@@ -16,6 +16,8 @@ final class BackgroundDelivery {
         var observe: ((HealthMetric, @escaping WakeHandler) -> AnyObject?)?
         var stopObserving: ((AnyObject) -> Void)?
         var setBackgroundDelivery: ((Bool, HealthMetric) async throws -> Void)?
+        /// 记录已登记后台投递的指标；nil 用 UserDefaults.standard。
+        var registrationDefaults: UserDefaults?
 
         nonisolated init() {}
     }
@@ -24,7 +26,7 @@ final class BackgroundDelivery {
     private let health: HealthKitManager
     private let environment: Environment
     private let notifications: BackgroundSendNotifications
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private let registrationKey = "backgroundDelivery.metrics"
     private let logger = Logger(subsystem: "cn.Teethe.HealthExporter", category: "BackgroundDelivery")
     private var observers: [HealthMetric: AnyObject] = [:]
@@ -36,6 +38,10 @@ final class BackgroundDelivery {
     private var registrationsChanged = false
     /// 保护数据可用 / 应用激活时重试读取钥匙串的通知观察者。
     nonisolated(unsafe) private var recoveryObservers: [NSObjectProtocol] = []
+    /// 进行中的解锁 / 激活恢复；同一轮里的多次通知合并到它。
+    private var recoveryTask: Task<Void, Never>?
+    /// 恢复发起的补读还没结束：再来的通知不重复入队。
+    private var recoveryReadInFlight = false
 
     private lazy var push = BackgroundPush(
         configuration: { [weak self] in
@@ -74,17 +80,15 @@ final class BackgroundDelivery {
         self.settings = settings
         self.health = health
         self.environment = environment
+        self.defaults = environment.registrationDefaults ?? .standard
         self.notifications = BackgroundSendNotifications(settings: settings)
         registrations = Set((defaults.stringArray(forKey: registrationKey) ?? []).compactMap(HealthMetric.init(rawValue:)))
-        // 钥匙串记录读不出时，不依赖观察回调或用户操作，在保护数据可用或应用激活时独立重试。
-        // 恢复后由配置跟踪重新计算推送配置，按当时的开关、待复核状态和地址决定是否发送。
+        // 钥匙串记录读不出、后台读不出健康数据或订阅失败时，不依赖观察回调或用户操作，
+        // 在保护数据可用或应用激活时独立重试；两种通知常在同一次解锁里先后到达，合并处理。
         recoveryObservers = [UIApplication.protectedDataDidBecomeAvailableNotification,
                              UIApplication.didBecomeActiveNotification].map { name in
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.retryEndpointRecordIfNeeded()
-                    self?.retryBackgroundReadIfNeeded()
-                }
+                MainActor.assumeIsolated { self?.handleRecoveryEvent() }
             }
         }
     }
@@ -99,19 +103,44 @@ final class BackgroundDelivery {
         Task { [settings] in await settings.reloadEndpointRecordIfNeeded() }
     }
 
-    /// 上次后台读不出健康数据（如设备锁定）或订阅更新失败时，在保护数据可用或应用激活时重试；
-    /// 进度一直保留，重试读取仍走同一推送队列和发送许可，不额外产生发送记录。
-    func retryBackgroundReadIfNeeded() {
-        let status = settings.backgroundReadStatus
-        if status.registrationFailed, !observers.isEmpty {
-            registrationsChanged = true
-            if registrationWorker == nil {
-                registrationWorker = Task { await reconcileRegistrations() }
-            }
+    /// 一次解锁 / 激活：
+    /// - 订阅重试按当前观察范围与本次启动已登记成功的差集触发（复用进行中的登记任务），
+    ///   不依赖上一轮登记最后才写的失败标记；
+    /// - 钥匙串读不出就重试读取，读取中就复用那次读取；读完后按最新的读取状态、开关、待复核、
+    ///   地址和观察范围复核，仍需要补读才入队（走同一推送队列和发送许可，不额外产生发送记录）。
+    /// 进行中的恢复会在读取结束后按最新状态复核，所以期间再来的通知直接合并。
+    func handleRecoveryEvent() {
+        retryRegistrationsIfNeeded()
+        guard recoveryTask == nil else { return }
+        recoveryTask = Task { [weak self] in
+            await self?.recover()
+            self?.recoveryTask = nil
         }
-        guard status.unreadable != nil, settings.endpointRecordStatus == .available else { return }
+    }
+
+    private func recover() async {
+        switch settings.endpointRecordStatus {
+        case .available:
+            break
+        case .loading, .unavailable:
+            guard await settings.reloadEndpointRecordIfNeeded() else { return }
+        case .legacyCorrupt:
+            return
+        }
         refreshSettingsIfNeeded()
-        push.notify(completion: {})
+        guard !recoveryReadInFlight, settings.backgroundReadStatus.unreadable != nil,
+              let config = currentConfiguration(), !observers.isEmpty,
+              Set(config.metrics).isSubset(of: Set(observers.keys)) else { return }
+        recoveryReadInFlight = true
+        push.notify { [weak self] in self?.recoveryReadInFlight = false }
+    }
+
+    private func retryRegistrationsIfNeeded() {
+        guard !observers.isEmpty, !Set(observers.keys).subtracting(enabledThisLaunch).isEmpty else { return }
+        registrationsChanged = true
+        if registrationWorker == nil {
+            registrationWorker = Task { await reconcileRegistrations() }
+        }
     }
 
     func start() {
@@ -249,7 +278,8 @@ final class BackgroundDelivery {
                     logger.error("Could not disable HealthKit background delivery.")
                 }
             }
-            for metric in desired.subtracting(enabledThisLaunch) {
+            // 按指标登记顺序逐个登记（顺序固定，便于推断与测试）。
+            for metric in HealthMetric.registered where desired.contains(metric) && !enabledThisLaunch.contains(metric) {
                 if registrationsChanged || configurationNeedsRefresh { break }
                 registrations.insert(metric)
                 persistRegistrations()

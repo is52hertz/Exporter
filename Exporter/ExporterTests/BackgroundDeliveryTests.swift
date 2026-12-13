@@ -99,6 +99,7 @@ final class DeliveryHarness {
         env.now = clock.read
         env.waitForDeadline = { [deadlineControl] instant in try await deadlineControl.wait(until: instant) }
         env.batchingDelay = .zero
+        env.registrationDefaults = defaults
         env.observe = { [unowned self] metric, handler in
             let token = NSObject()
             wakeHandlers[metric] = handler
@@ -223,5 +224,102 @@ struct BackgroundDeliveryTests {
         #expect(h.deadlineControl.requested.last == receivedAt.advanced(by: .seconds(25)))
         fetchGate.open()
         try await h.waitUntil { completions == 1 }
+    }
+
+    // MARK: 解锁 / 激活补读与钥匙串恢复、后台登记（Sol 632 · 3）
+
+    /// 只来一次解锁：钥匙串此时还读不出，恢复读取后复核状态并补读一次，不需要第二次事件。
+    @Test func singleUnlockRecoversTheKeychainThenRereads() async throws {
+        let h = try await DeliveryHarness.make(readFailure: errSecInteractionNotAllowed)
+        defer { h.cleanUp() }
+        #expect(h.settings.endpointRecordStatus == .unavailable)
+        let earlier = Date(timeIntervalSince1970: 1_000)
+        h.settings.backgroundReadStatus.recordRead(nil, at: earlier)
+        h.settings.backgroundReadStatus.recordRead(.all, at: Date(timeIntervalSince1970: 2_000))
+        h.delivery.start()
+        #expect(!h.wakeHandlers.isEmpty, "读不出钥匙串时保留唤醒入口")
+
+        h.store.readFailure = nil
+        h.delivery.handleRecoveryEvent()
+        try await h.waitUntil { h.sends == 1 }
+        #expect(h.fetches == 1)
+        try await h.waitUntil { h.settings.backgroundReadStatus.unreadable == nil }
+        #expect(try #require(h.settings.backgroundReadStatus.lastSuccessfulRead) > earlier)
+    }
+
+    /// 钥匙串读取中收到解锁，期间关闭推送：读完后按最新开关复核，不补读。
+    @Test func pushTurnedOffDuringRecoveryLoadDoesNotReread() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let h = try await DeliveryHarness.make(loadGate: gate)
+        defer { h.cleanUp() }
+        h.settings.backgroundReadStatus.recordRead(.all, at: Date())
+        h.delivery.start()
+        h.delivery.handleRecoveryEvent()
+        h.settings.backgroundPushEnabled = false
+
+        h.store.readGate = nil
+        gate.signal()
+        try await h.waitUntil { h.settings.endpointRecordStatus == .available }
+        try await h.settle()
+        #expect(h.fetches == 0)
+        #expect(h.sends == 0)
+        #expect(h.settings.backgroundReadStatus.unreadable == .all, "没有补读，状态保留")
+    }
+
+    /// 同一次解锁先后来了「保护数据可用」和「应用激活」：只补读一次，复用同一次钥匙串读取。
+    @Test func twoRecoveryNotificationsReuseOneLoadAndOneReread() async throws {
+        let gate = DispatchSemaphore(value: 0)
+        let h = try await DeliveryHarness.make(loadGate: gate)
+        defer { h.cleanUp() }
+        h.settings.backgroundReadStatus.recordRead(.all, at: Date())
+        h.delivery.start()
+        let fetchGate = BackgroundPushTests.Gate()
+        h.fetchGate = fetchGate
+        let readsBefore = h.store.readCount
+
+        h.delivery.handleRecoveryEvent()
+        h.delivery.handleRecoveryEvent()
+        try await h.waitUntil { h.store.readsWaiting == 1 }
+        h.store.readGate = nil
+        gate.signal()
+        await fetchGate.untilWaiting(1)
+        // 补读还在进行时又来一次激活：也不重复入队。
+        h.delivery.handleRecoveryEvent()
+        try await h.settle()
+        #expect(h.fetches == 1)
+        fetchGate.open()
+        try await h.waitUntil { h.sends == 1 }
+        try await h.settle()
+        #expect(h.fetches == 1)
+        #expect(h.store.readCount == readsBefore + 1, "两次通知复用同一次钥匙串读取")
+    }
+
+    /// 前一项登记失败、正在等后一项登记时解锁：失败标记还没写，但按差集照样重试前一项。
+    @Test func unlockDuringNextRegistrationRetriesTheEarlierFailure() async throws {
+        let step = try #require(HealthMetric(rawValue: "stepCount"))
+        let heart = try #require(HealthMetric(rawValue: "heartRate"))
+        let ordered = HealthMetric.registered.filter { $0 == step || $0 == heart }
+        let (first, second) = (ordered[0], ordered[1])
+        let h = try await DeliveryHarness.make(metrics: [step.rawValue, heart.rawValue])
+        defer { h.cleanUp() }
+        let registrationGate = BackgroundPushTests.Gate()
+        var attempts: [HealthMetric: Int] = [:]
+        h.registration = { enabled, metric in
+            guard enabled else { return }
+            attempts[metric, default: 0] += 1
+            if metric == first, attempts[metric] == 1 { throw HKError(.errorDatabaseInaccessible) }
+            if metric == second, attempts[metric] == 1 { await registrationGate.wait() }
+        }
+        h.delivery.start()
+        await registrationGate.untilWaiting(1)
+        #expect(attempts[first] == 1)
+        #expect(!h.settings.backgroundReadStatus.registrationFailed, "失败标记要等这一轮登记结束才写")
+
+        h.delivery.handleRecoveryEvent()
+        registrationGate.open()
+        try await h.waitUntil { attempts[first] == 2 }
+        try await h.settle()
+        #expect(attempts[second] == 1)
+        #expect(!h.settings.backgroundReadStatus.registrationFailed)
     }
 }
