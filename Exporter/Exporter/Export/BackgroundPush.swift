@@ -14,7 +14,17 @@ final class BackgroundPush {
 
     nonisolated enum ResultNotice: Equatable, Sendable {
         case success(sampleCount: Int, destination: SendReceipt.Destination)
+        /// 一轮里有的页送到主地址、有的页送到备用地址。
+        case splitSuccess(primaryCount: Int, backupCount: Int)
         case notConfirmed
+
+        init?(_ outcome: SendAttempt.Outcome) {
+            switch outcome {
+            case .success(let count, let destination): self = .success(sampleCount: count, destination: destination)
+            case .splitSuccess(let primary, let backup): self = .splitSuccess(primaryCount: primary, backupCount: backup)
+            case .deliveryUnconfirmed, .failure: return nil
+            }
+        }
     }
 
     /// 整轮期限：从收到观察回调的那一刻（单调时钟）算起，覆盖冷启动等待钥匙串、排队、约 2 秒合并等待、
@@ -233,7 +243,8 @@ final class BackgroundPush {
         var excluded = Set<HealthMetric>()
         var failed = Set<HealthMetric>()
         var readEver = Set<HealthMetric>()
-        var sentCount = 0
+        // 按目的地累计：多页可能先后走主、备用地址（回退规则不变），不能把总数记到最后一页的地址上。
+        var sent: [SendReceipt.Destination: Int] = [:]
         var notice: ResultNotice?
         while round.isLive {
             let metrics = config.metrics.filter { !excluded.contains($0) }
@@ -282,10 +293,12 @@ final class BackgroundPush {
             let date = Date()
             commit(outcome, receipt.dated(at: date, origin: .background))
             guard isCurrent(config, round) else { break }
-            sentCount += outcome.samples.count
-            recordAttempt(SendAttempt(date: date, origin: .background,
-                                      outcome: .success(sampleCount: sentCount, destination: receipt.destination)))
-            notice = .success(sampleCount: sentCount, destination: receipt.destination)
+            sent[receipt.destination, default: 0] += outcome.samples.count
+            if let total = SendAttempt.Outcome.delivered(primaryCount: sent[.primary] ?? 0,
+                                                         backupCount: sent[.backup] ?? 0) {
+                recordAttempt(SendAttempt(date: date, origin: .background, outcome: total))
+                notice = ResultNotice(total)
+            }
             guard page.hasMore else { break }
             // 已读到末尾、本页已提交的指标，本轮不再查；读不出或被跳过的也不在本轮反复重试。
             excluded.formUnion(page.completedMetrics)

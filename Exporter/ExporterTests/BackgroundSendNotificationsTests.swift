@@ -74,6 +74,22 @@ struct BackgroundSendNotificationsTests {
         #expect(fixture.requests.last?.content.body != request.content.body)
     }
 
+    /// 一轮里主、备用地址都有送达：通知写总数和两处各自的条数，不写地址。
+    @Test func splitSuccessNoticeShowsPerDestinationCounts() async throws {
+        let fixture = Fixture()
+        fixture.settings.backgroundNotificationMode = .all
+        fixture.settings.endpoint = "https://private.example.test"
+        await fixture.notifications.report(.splitSuccess(primaryCount: 5000, backupCount: 2))
+        let request = try #require(fixture.requests.first)
+        #expect(request.identifier == BackgroundSendNotifications.successIdentifier)
+        #expect(request.content.body.contains(5002.formatted()))
+        #expect(request.content.body.contains(5000.formatted()))
+        #expect(request.content.body.contains("主地址"))
+        #expect(request.content.body.contains("备用地址"))
+        #expect(!request.content.body.contains("private"))
+        #expect(request.content.interruptionLevel == .passive)
+    }
+
     @Test func deniedPermissionDoesNotScheduleAndSchedulingCanRetryOnNextFailure() async {
         let fixture = Fixture()
         fixture.settings.backgroundNotificationMode = .failures

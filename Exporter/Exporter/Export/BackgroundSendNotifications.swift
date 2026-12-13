@@ -58,7 +58,7 @@ final class BackgroundSendNotifications {
         guard settings.backgroundPushEnabled, !Task.isCancelled else { return }
         let kind: Kind
         switch result {
-        case .success:
+        case .success, .splitSuccess:
             settings.clearBackgroundFailures()
             kind = .success
         case .notConfirmed:
@@ -139,6 +139,10 @@ final class BackgroundSendNotifications {
             case .backup:
                 content.body = String(localized: "已发送 \(count) 条样本 · 备用地址")
             }
+        case .splitSuccess(let primary, let backup):
+            content.interruptionLevel = .passive
+            content.title = String(localized: "后台推送完成")
+            content.body = String(localized: "已发送 \(primary + backup) 条样本 · 主地址 \(primary) 条 · 备用地址 \(backup) 条")
         case .notConfirmed:
             content.interruptionLevel = .active
             content.sound = .default

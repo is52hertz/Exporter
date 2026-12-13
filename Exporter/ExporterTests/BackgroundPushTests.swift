@@ -307,6 +307,38 @@ struct BackgroundPushTests {
         #expect(fixture.events.last == "complete")
     }
 
+    /// 多页先后走主、备用地址（回退规则不变）：按目的地分别计数，不把总数记到最后一页的地址上，也不关联单一主机。
+    /// 同一地址的页照旧累计。
+    @Test(arguments: [(SendReceipt.Destination.primary, SendReceipt.Destination.backup),
+                      (.backup, .primary), (.primary, .primary)])
+    func pagesToDifferentDestinationsAreCountedPerDestination(first: SendReceipt.Destination,
+                                                              second: SendReceipt.Destination) async throws {
+        let fixture = try Fixture()
+        fixture.setBackup("http://192.168.1.2/health")
+        fixture.pageSize = 3
+        fixture.pages = [fixture.pageSamples(1, count: 3), fixture.pageSamples(2, count: 2)]
+        func receipt(_ destination: SendReceipt.Destination) -> SendReceipt {
+            .init(destination: destination, host: destination == .primary ? "example.test" : "192.168.1.2")
+        }
+        fixture.onSend = { [unowned fixture] in
+            fixture.receipt = receipt(fixture.sentPages.count == 1 ? first : second)
+        }
+
+        await fixture.notify()?.value
+
+        #expect(fixture.sentPages == ["page1", "page2"])
+        let expected: SendAttempt.Outcome = first == second
+            ? .success(sampleCount: 5, destination: first)
+            : .splitSuccess(primaryCount: first == .primary ? 3 : 2, backupCount: first == .backup ? 3 : 2)
+        #expect(fixture.settings.lastSendAttempt?.outcome == expected)
+        #expect(fixture.notices == [try #require(BackgroundPush.ResultNotice(expected))])
+        let restarted = try fixture.restartSettings()
+        #expect(restarted.lastSendAttempt?.outcome == expected, "分目的地的记录可持久化")
+        #expect(restarted.lastSendReceipt?.destination == second, "回执仍是最后一页的")
+        let host = try #require(restarted.lastSendAttempt).confirmedHost(from: restarted.lastSendReceipt)
+        #expect(host == (first == second ? receipt(second).host : nil), "两处都有送达时不关联单一主机")
+    }
+
     @Test(arguments: HangStage.allCases)
     func hungStagePastDeadlineCompletesOnceWithoutLateCommit(stage: HangStage) async throws {
         let fixture = try Fixture()
@@ -638,6 +670,18 @@ struct BackgroundPushTests {
         #expect(fixture.reads == [nil])
         #expect(fixture.settings.backgroundReadStatus.unreadable == nil)
         #expect(try #require(fixture.settings.backgroundReadStatus.lastSuccessfulRead) > Self.earlierSuccess)
+    }
+
+    /// 旧版本存下的单一地址记录照常读出；分目的地的新记录可往返。
+    @Test func sendAttemptOutcomeStaysCompatibleWithOldRecords() throws {
+        let old = Data(#"{"date":0,"origin":"background","outcome":{"success":{"sampleCount":4,"destination":"backup"}}}"#.utf8)
+        let decoded = try JSONDecoder().decode(SendAttempt.self, from: old)
+        #expect(decoded.outcome == .success(sampleCount: 4, destination: .backup))
+        let split = SendAttempt(date: Date(timeIntervalSince1970: 5), origin: .background,
+                                outcome: .splitSuccess(primaryCount: 5000, backupCount: 2))
+        #expect(try JSONDecoder().decode(SendAttempt.self, from: JSONEncoder().encode(split)) == split)
+        #expect(SendAttempt.Outcome.delivered(primaryCount: 0, backupCount: 0) == nil)
+        #expect(SendAttempt.Outcome.delivered(primaryCount: 3, backupCount: 0) == .success(sampleCount: 3, destination: .primary))
     }
 
     @Test func readStatusRecordingKeepsLastSuccessAndPersists() throws {

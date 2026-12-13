@@ -256,6 +256,10 @@ struct ContentView: View {
                 case (.backup, nil): Text("已发送 \(count) 条样本 · 备用地址")
                 }
             }
+        case .splitSuccess(let primary, let backup):
+            sendSummary(date: attempt.date, origin: attempt.origin, symbol: "checkmark.circle.fill", color: .green) {
+                Text("已发送 \(primary + backup) 条样本 · 主地址 \(primary) 条 · 备用地址 \(backup) 条")
+            }
         case .deliveryUnconfirmed:
             sendSummary(date: attempt.date, origin: attempt.origin, symbol: "questionmark.circle.fill", color: .orange) {
                 Text("发送结果未确认 · 再发可能重复")
