@@ -18,6 +18,8 @@ final class BackgroundDelivery {
         var setBackgroundDelivery: ((Bool, HealthMetric) async throws -> Void)?
         /// 记录已登记后台投递的指标；nil 用 UserDefaults.standard。
         var registrationDefaults: UserDefaults?
+        /// 通知的安排 / 撤回 / 权限查询；nil 用系统通知中心。测试注入假的。
+        var notificationCenter: BackgroundSendNotifications.SystemCenter?
 
         nonisolated init() {}
     }
@@ -76,12 +78,13 @@ final class BackgroundDelivery {
                    startAuthorization: startAuthorization)
     }
 
-    init(settings: AppSettings, health: HealthKitManager, environment: Environment = .init()) {
+    /// environment 必须显式给出（线上传 `.init()`）。测试目标里另有不带它的便捷构造，接的是假通知中心。
+    init(settings: AppSettings, health: HealthKitManager, environment: Environment) {
         self.settings = settings
         self.health = health
         self.environment = environment
         self.defaults = environment.registrationDefaults ?? .standard
-        self.notifications = BackgroundSendNotifications(settings: settings)
+        self.notifications = BackgroundSendNotifications(settings: settings, center: environment.notificationCenter ?? .system)
         registrations = Set((defaults.stringArray(forKey: registrationKey) ?? []).compactMap(HealthMetric.init(rawValue:)))
         // 钥匙串记录读不出、后台读不出健康数据或订阅失败时，不依赖观察回调或用户操作，
         // 在保护数据可用或应用激活时独立重试；两种通知常在同一次解锁里先后到达，合并处理。

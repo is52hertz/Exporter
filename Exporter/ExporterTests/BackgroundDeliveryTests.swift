@@ -71,7 +71,7 @@ final class DeliveryHarness {
     }
 
     private func environment() -> BackgroundDelivery.Environment {
-        var env = BackgroundDelivery.Environment()
+        var env = BackgroundDelivery.Environment.forTests()
         env.fetchPage = { [unowned self] metrics, _ in
             fetches += 1
             if let fetchGate { await fetchGate.wait() }

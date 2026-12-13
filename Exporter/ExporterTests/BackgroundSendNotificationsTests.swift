@@ -5,6 +5,21 @@ import UserNotifications
 
 @MainActor
 struct BackgroundSendNotificationsTests {
+    @Test func testDeliveriesRouteRevocationsToTheFakeCenter() async throws {
+        // 守门：测试里构造的 BackgroundDelivery 撤回通知时只到假通知中心，不会去等真实的通知服务。
+        let suite = "BackgroundSendNotificationsTests.wiring.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        if !settings.hasEndpoint { settings.endpoint = "https://original.example.test/export" }
+        settings.backgroundPushEnabled = true
+        let fake = FakeNotificationCenter()
+        let delivery = BackgroundDelivery(settings: settings, health: HealthKitManager(), environment: .forTests(fake))
+        settings.backgroundPushEnabled = false
+        #expect(fake.removed == [BackgroundSendNotifications.successIdentifier, BackgroundSendNotifications.failureIdentifier])
+        withExtendedLifetime(delivery) {}
+    }
+
     @Test func freshAndPreviouslyInstalledDefaultsDoNotNotify() async {
         let fixture = Fixture()
         #expect(fixture.settings.backgroundNotificationMode == .off)

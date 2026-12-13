@@ -20,16 +20,33 @@ final class BackgroundSendNotifications {
     private var inFlightAdds: [Kind: [CheckedContinuation<Void, Never>]] = [:]
     private let logger = Logger(subsystem: "cn.Teethe.Exporter", category: "BackgroundSendNotifications")
 
+    /// 系统通知中心的三个入口。线上用 `.system`；测试注入假的，不碰真实的通知服务
+    /// （模拟器上它第一次回复可能要几十秒，撤回又是主线程上的同步调用）。
+    struct SystemCenter {
+        var authorization: @MainActor () async -> Authorization
+        var schedule: @MainActor (UNNotificationRequest) async throws -> Void
+        var removeNotice: @MainActor (String) -> Void
+
+        static let system = SystemCenter(
+            authorization: { await BackgroundSendNotifications.authorizationStatus() },
+            schedule: { request in try await UNUserNotificationCenter.current().add(request) },
+            removeNotice: { identifier in
+                let center = UNUserNotificationCenter.current()
+                center.removePendingNotificationRequests(withIdentifiers: [identifier])
+                center.removeDeliveredNotifications(withIdentifiers: [identifier])
+            })
+    }
+
+    convenience init(settings: AppSettings, center: SystemCenter) {
+        self.init(settings: settings, authorization: center.authorization,
+                  schedule: center.schedule, removeNotice: center.removeNotice)
+    }
+
+    /// 三个入口都必须显式给出（没有默认的系统实现），测试不会在不经意间接到真实通知中心。
     init(settings: AppSettings,
-         authorization: @escaping @MainActor () async -> Authorization = { await BackgroundSendNotifications.authorizationStatus() },
-         schedule: @escaping @MainActor (UNNotificationRequest) async throws -> Void = { request in
-             try await UNUserNotificationCenter.current().add(request)
-         },
-         removeNotice: @escaping @MainActor (String) -> Void = { identifier in
-             let center = UNUserNotificationCenter.current()
-             center.removePendingNotificationRequests(withIdentifiers: [identifier])
-             center.removeDeliveredNotifications(withIdentifiers: [identifier])
-         }) {
+         authorization: @escaping @MainActor () async -> Authorization,
+         schedule: @escaping @MainActor (UNNotificationRequest) async throws -> Void,
+         removeNotice: @escaping @MainActor (String) -> Void) {
         self.settings = settings
         self.authorization = authorization
         self.schedule = schedule
