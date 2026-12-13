@@ -348,9 +348,15 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
 
                     if let count = confirm.estimatedCount {
-                        Text("约 \(count) 条样本")
-                            .font(.subheadline.weight(.medium))
-                            .contentTransition(.numericText())
+                        Group {
+                            if confirm.estimateIsLowerBound {
+                                Text("至少 \(count) 条样本")
+                            } else {
+                                Text("约 \(count) 条样本")
+                            }
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .contentTransition(.numericText())
                     } else {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)

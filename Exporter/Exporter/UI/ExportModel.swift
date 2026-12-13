@@ -15,7 +15,7 @@ import UIKit
 final class ExportModel {
     let settings: AppSettings
     let health: HealthKitManager
-    private let manualSender: (any ExportSender)?
+    private let manualSender: (any ExportFileSender)?
 
     // 导出产物（大数据落盘，仅轻量摘要驻留内存，避免巨型字符串卡渲染）
     var exportFileURL: URL? {
@@ -88,10 +88,11 @@ final class ExportModel {
     // 大导出确认弹层（非 nil 即显示）
     var confirm: LargeExportConfirm?
 
-    /// 确认弹层背后的估算读取（任务链上的一环）。
+    /// 确认弹层背后的条数估算（有上限的查询，任务链上的一环）。
     private var fetchTask: Task<Void, Never>?
     /// 当前估算的标识：只有仍是当前估算的结果才写回弹层，迟到结果不会覆盖新结果。
     private var estimateID: UUID?
+    /// 读后兜底弹出确认时已经读完的结果：「继续全部」直接用它，不再查询。估算弹层没有这份结果。
     private var pendingOutcome: HealthKitManager.FetchOutcome?
 
     /// 大导出确认状态。estimatedCount 为 nil 表示仍在估算。
@@ -99,6 +100,8 @@ final class ExportModel {
         let spanText: String
         var estimatedCount: Int?
         let recentDays: Int
+        /// 估算到了上限：实际条数可能更多，显示「至少 N 条」。
+        var estimateIsLowerBound = false
     }
 
     /// 预览摘要里展示的单指标条数。后台任务中构造，需脱离 MainActor 隔离。
@@ -116,7 +119,7 @@ final class ExportModel {
         self.init(settings: AppSettings(), health: HealthKitManager())
     }
 
-    init(settings: AppSettings, health: HealthKitManager, manualSender: (any ExportSender)? = nil) {
+    init(settings: AppSettings, health: HealthKitManager, manualSender: (any ExportFileSender)? = nil) {
         self.settings = settings
         self.health = health
         self.manualSender = manualSender
@@ -442,13 +445,14 @@ final class ExportModel {
         cancelEstimate()
         let id = UUID()
         estimateID = id
+        // 只做有上限的计数查询，不读取全部样本；「继续全部」时才完整读取。
         fetchTask = chainWork { [weak self] in
             guard let self, !Task.isCancelled, self.estimateID == id else { return }
             do {
-                let outcome = try await self.health.fetch(metrics: metrics, mode: mode, start: start, end: end)
+                let estimate = try await self.health.estimate(metrics: metrics, mode: mode, start: start, end: end)
                 guard !Task.isCancelled, self.estimateID == id else { return }
-                self.pendingOutcome = outcome
-                self.confirm?.estimatedCount = outcome.samples.count
+                self.confirm?.estimatedCount = estimate.count
+                self.confirm?.estimateIsLowerBound = estimate.isLowerBound
             } catch {
                 guard !Task.isCancelled, self.estimateID == id else { return }
                 self.estimateID = nil
@@ -497,19 +501,39 @@ final class ExportModel {
         error is CancellationError || Task.isCancelled
     }
 
-    /// 继续导出全部：复用确认阶段已取的样本，不重复查询。
+    /// 继续导出全部：估算只数了条数，这里才完整读取（可取消）；读后兜底时已读完的结果直接复用，不重复查询。
     func confirmContinueAll() {
-        guard let outcome = pendingOutcome else { return }   // 估算未完成时按钮应禁用
+        guard confirm?.estimatedCount != nil else { return }   // 估算未完成时按钮应禁用
         // 连点守护：同步置 isWorking，同一 runloop 内的第二次点击直接被拦下。
         guard !isWorking else { return }
         isWorking = true
         let snap = confirmSnapshot ?? makeSnapshot()
         let metrics = confirmMetrics ?? selectedMetricsInOrder
+        let readyOutcome = pendingOutcome
         confirm = nil
         confirmSnapshot = nil
         confirmMetrics = nil
         cancelEstimate()
+        let mode = snap.mode
+        let start = snap.mode == .range ? snap.rangeStart : nil
+        let end = snap.mode == .range ? snap.rangeEnd : nil
+        // 任务链保证被取消的估算停止后才发起完整读取。
         beginReading { [self] in
+            let outcome: HealthKitManager.FetchOutcome
+            if let readyOutcome {
+                outcome = readyOutcome
+            } else {
+                guard !Task.isCancelled else { return noteReadingCancelled() }
+                do {
+                    outcome = try await health.fetch(metrics: metrics, mode: mode, start: start, end: end)
+                } catch where Self.isCancellation(error) {
+                    return noteReadingCancelled()
+                } catch {
+                    errorMessage = error.localizedDescription
+                    return
+                }
+                guard !Task.isCancelled else { return noteReadingCancelled() }
+            }
             await finishExport(outcome: outcome, metrics: metrics,
                                isFullIncremental: outcome.isIncremental, snapshot: snap)
         }
@@ -795,6 +819,12 @@ final class ExportModel {
 
     // MARK: 发送
 
+    /// 文件字节数；文件不存在时抛出。在后台线程调用。
+    nonisolated static func fileByteCount(at url: URL) throws -> Int {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes[.size] as? NSNumber)?.intValue ?? 0
+    }
+
     private func clearManualSendFeedback() {
         manualFeedbackAttemptID = nil
         manualSendOutcome = nil
@@ -841,12 +871,13 @@ final class ExportModel {
             let sender = manualSender ?? HTTPSender(endpoint: settings.endpoint,
                                                     backupEndpoint: settings.backupEndpoint,
                                                     authorizationHeader: settings.authorizationHeader)
-            let data = try await Task.detached(priority: .userInitiated) {
-                try Data(contentsOf: fileURL)
+            // 只取文件大小（不读内容）；上传时由 URLSession 从文件按需读取，不把整份文件读进内存。
+            let byteCount = try await Task.detached(priority: .userInitiated) {
+                try Self.fileByteCount(at: fileURL)
             }.value
-            guard !data.isEmpty, !Task.isCancelled else { return }
+            guard byteCount > 0, !Task.isCancelled else { return }
             transportInvoked = true
-            let resultReceipt = try await sender.send(data)
+            let resultReceipt = try await sender.send(fileAt: fileURL)
             let date = Date()
             let receipt = resultReceipt.dated(at: date)
             settings.lastSendReceipt = receipt

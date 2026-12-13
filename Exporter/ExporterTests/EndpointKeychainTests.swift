@@ -1042,12 +1042,12 @@ struct EndpointKeychainTests {
         try await body(defaults, InMemoryEndpointRecordStore())
     }
 
-    private nonisolated final class RecordingSender: ExportSender, @unchecked Sendable {
+    private nonisolated final class RecordingSender: ExportFileSender, @unchecked Sendable {
         private let lock = NSLock()
         private var calls = 0
         var count: Int { lock.withLock { calls } }
 
-        func send(_ data: Data) async throws -> SendReceipt {
+        func send(fileAt url: URL) async throws -> SendReceipt {
             lock.withLock { calls += 1 }
             return SendReceipt(destination: .primary, host: "receiver.example.test")
         }
@@ -1058,7 +1058,7 @@ struct EndpointKeychainTests {
         let fileURL: URL
         let model: ExportModel
 
-        init(settings: AppSettings, sender: any ExportSender) throws {
+        init(settings: AppSettings, sender: any ExportFileSender) throws {
             fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("EndpointKeychainTests-\(UUID()).json")
             try Data("{}".utf8).write(to: fileURL, options: .atomic)
             model = ExportModel(settings: settings, health: HealthKitManager(), manualSender: sender)

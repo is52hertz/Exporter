@@ -17,12 +17,15 @@ typealias HealthQueryStop = @Sendable () -> Void
 /// 调用方（`HealthKitManager.runOnce`）只认第一次。
 nonisolated struct HealthQueryEngine: Sendable {
     typealias SampleCompletion = @Sendable (Result<[HKSample], Error>) -> Void
-    typealias AnchoredCompletion = @Sendable (Result<([HKSample], HKQueryAnchor?), Error>) -> Void
+    /// 增量查询结果：样本、同一批里的删除记录数（limit 同时计入两者）、新 anchor。
+    typealias AnchoredBatch = (samples: [HKSample], deletedCount: Int, anchor: HKQueryAnchor?)
+    typealias AnchoredCompletion = @Sendable (Result<AnchoredBatch, Error>) -> Void
 
     var sampleQuery: @Sendable (_ type: HKSampleType, _ predicate: NSPredicate?, _ limit: Int,
                                 _ sort: [NSSortDescriptor], _ completion: @escaping SampleCompletion) -> HealthQueryStop
+    /// limit 为 HKObjectQueryNoLimit 时读完整个增量（手动导出）；估算条数时传有限值。
     var anchoredQuery: @Sendable (_ type: HKSampleType, _ predicate: NSPredicate?, _ anchor: HKQueryAnchor?,
-                                  _ completion: @escaping AnchoredCompletion) -> HealthQueryStop
+                                  _ limit: Int, _ completion: @escaping AnchoredCompletion) -> HealthQueryStop
 
     static func live(_ store: HKHealthStore) -> HealthQueryEngine {
         HealthQueryEngine(
@@ -38,13 +41,13 @@ nonisolated struct HealthQueryEngine: Sendable {
                 store.execute(query)
                 return { store.stop(query) }
             },
-            anchoredQuery: { type, predicate, anchor, completion in
+            anchoredQuery: { type, predicate, anchor, limit, completion in
                 let query = HKAnchoredObjectQuery(type: type, predicate: predicate, anchor: anchor,
-                                                  limit: HKObjectQueryNoLimit) { _, samples, _, newAnchor, error in
+                                                  limit: limit) { _, samples, deleted, newAnchor, error in
                     if let error {
                         completion(.failure(error))
                     } else {
-                        completion(.success((samples ?? [], newAnchor)))
+                        completion(.success((samples ?? [], deleted?.count ?? 0, newAnchor)))
                     }
                 }
                 store.execute(query)
