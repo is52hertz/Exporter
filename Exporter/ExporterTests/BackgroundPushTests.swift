@@ -979,26 +979,27 @@ nonisolated struct BackgroundPageAssemblyTests {
 
     typealias Part = HealthKitManager.AnchoredPart
 
-    static func part(_ metric: HealthMetric, count: Int) -> Part {
+    static func part(_ metric: HealthMetric, count: Int, hasMore: Bool = false) -> Part {
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         let samples = (0..<count).map { index in
             HealthSample(type: metric.rawValue, category: metric.category.rawValue, value: 1, stringValue: nil,
                          unit: nil, start: base.addingTimeInterval(Double(index * 2 + metric.rawValue.count % 2)),
                          end: base, source: "Test", uuid: "\(metric.rawValue)-\(index)")
         }
-        return Part(samples: samples, anchorData: Data(metric.rawValue.utf8), consumed: count)
+        return Part(samples: samples, anchorData: Data(metric.rawValue.utf8), consumed: count, hasMore: hasMore)
     }
 
     @Test func pageSharesOneBudgetAndStopsAtTheMetricThatFillsIt() async throws {
         let metrics = try ["stepCount", "heartRate", "sleepAnalysis"].map { try #require(HealthMetric(rawValue: $0)) }
         var requested: [String: Int] = [:]
-        let page = try await HealthKitManager.assembleBackgroundPage(metrics: metrics, limit: 5) { metric, limit in
+        let page = try await HealthKitManager.assembleBackgroundPage(metrics: metrics, limit: 5) { metric, limit, _ in
             requested[metric.rawValue] = limit
-            return Self.part(metric, count: metric == metrics[0] ? 3 : limit)
+            return metric == metrics[0] ? Self.part(metric, count: 3) : Self.part(metric, count: limit, hasMore: true)
         }
         #expect(requested == ["stepCount": 5, "heartRate": 2])
         #expect(page.readMetrics == Array(metrics.prefix(2)))
         #expect(page.partialMetric == metrics[1])
+        #expect(page.unreadMetrics == [metrics[2]])
         #expect(page.hasMore)
         #expect(page.completedMetrics == [metrics[0]])
         #expect(page.outcome.samples.count == 5)
@@ -1008,7 +1009,7 @@ nonisolated struct BackgroundPageAssemblyTests {
 
     @Test func readErrorIsIsolatedToItsMetric() async throws {
         let metrics = try ["stepCount", "heartRate", "sleepAnalysis", "bodyMass"].map { try #require(HealthMetric(rawValue: $0)) }
-        let page = try await HealthKitManager.assembleBackgroundPage(metrics: metrics, limit: 100) { metric, _ in
+        let page = try await HealthKitManager.assembleBackgroundPage(metrics: metrics, limit: 100) { metric, _, _ in
             switch metric.rawValue {
             case "stepCount": throw HKError(.errorDatabaseInaccessible)
             case "heartRate": throw HKError(.errorAuthorizationDenied)
@@ -1026,7 +1027,7 @@ nonisolated struct BackgroundPageAssemblyTests {
     @Test func pageReadPropagatesCancellation() async throws {
         let metric = try #require(HealthMetric(rawValue: "stepCount"))
         await #expect(throws: CancellationError.self) {
-            _ = try await HealthKitManager.assembleBackgroundPage(metrics: [metric, metric], limit: 10) { _, _ in
+            _ = try await HealthKitManager.assembleBackgroundPage(metrics: [metric, metric], limit: 10) { _, _, _ in
                 throw CancellationError()
             }
         }
