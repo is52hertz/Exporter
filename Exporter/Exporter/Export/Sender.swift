@@ -37,32 +37,55 @@ nonisolated struct SendReceipt: Codable, Equatable, Sendable {
     }
 }
 
+/// 错误文案只带主机名，不回显完整地址（路径、查询参数可能含密钥）或 Authorization 头。
 nonisolated enum SenderError: LocalizedError {
     case missingEndpoint
-    case invalidURL(String)
-    case insecureScheme(String)
+    case invalidURL(host: String?)
+    case insecureScheme(host: String?)
+    case embeddedCredentials
     case invalidBackupEndpoint
     case unconfirmedDelivery
     case interruptedSuccessResponse(Int)
-    case httpStatus(Int, body: String?)
+    /// 只带状态码：响应体可能回显查询参数、短凭据、路径或健康数据片段，过滤无法保证安全，一律不保留、不显示。
+    case httpStatus(Int)
 
     var errorDescription: String? {
         switch self {
         case .missingEndpoint:
             return "未配置 API endpoint。"
-        case .invalidURL(let s):
-            return "endpoint 不是合法 URL：\(s)"
-        case .insecureScheme(let s):
-            return "主地址必须使用 https：\(s)"
+        case .invalidURL(let host):
+            return "主地址不是合法的 https 地址\(Self.hostNote(host))。"
+        case .insecureScheme(let host):
+            return "主地址必须使用 https\(Self.hostNote(host))。"
+        case .embeddedCredentials:
+            return "地址里不能包含用户名或密码，请改用 Authorization 头。"
         case .invalidBackupEndpoint:
             return "备用地址无效。请使用 https://；http:// 只能用于局域网地址。"
         case .unconfirmedDelivery:
             return "发送结果未确认。接收端可能已经收到数据，请确认后再决定是否重发。"
         case .interruptedSuccessResponse(let code):
             return "服务器返回 \(code)，但响应未接收完整。请在接收端确认后再决定是否重发。"
-        case .httpStatus(let code, let body):
-            return "服务器返回 \(code)。\(body ?? "")"
+        case .httpStatus(let code):
+            return "服务器返回 \(code)。\(Self.statusAdvice(code))"
         }
+    }
+
+    /// 按状态码给固定的本地建议，不引用服务器返回的任何文字。
+    static func statusAdvice(_ code: Int) -> String {
+        switch code {
+        case 401, 403: return "请检查 Authorization 头是否正确。"
+        case 404: return "请检查主地址的路径是否正确。"
+        case 413: return "数据量超过接收端限制，可缩短日期段或减少指标后重试。"
+        case 429: return "接收端请求过于频繁，请稍后重试。"
+        case 300...399: return "接收端要求重定向，为保护数据未跟随，请填写最终地址。"
+        case 500...599: return "接收端出错，请稍后重试或检查接收端日志。"
+        default: return "请检查接收端的配置。"
+        }
+    }
+
+    private static func hostNote(_ host: String?) -> String {
+        guard let host, !host.isEmpty else { return "" }
+        return "（\(host)）"
     }
 }
 
@@ -124,11 +147,18 @@ nonisolated struct HTTPSender: ExportSender {
         return URLSession(configuration: config, delegate: NoRedirectDelegate(), delegateQueue: nil)
     }
 
-    /// 只接受带主机名的 https 地址；其余（http、无主机、其他协议）一律拒绝。
+    /// 只接受带主机名的 https 地址；其余（http、无主机、其他协议、内嵌用户名或密码）一律拒绝。
     static func validatedURL(_ s: String) -> URL? {
         guard let url = URL(string: s), url.scheme?.lowercased() == "https",
-              let host = url.host, !host.isEmpty else { return nil }
+              let host = url.host, !host.isEmpty, !hasEmbeddedCredentials(s) else { return nil }
         return url
+    }
+
+    /// 与备用地址同一规则：地址的 authority 部分不得出现 user:password@。
+    static func hasEmbeddedCredentials(_ s: String) -> Bool {
+        if let url = URL(string: s), url.user != nil || url.password != nil { return true }
+        guard let delimiter = s.range(of: "://") else { return false }
+        return s[delimiter.upperBound...].prefix { !"/?#".contains($0) }.contains("@")
     }
 
     static func validatedBackupURL(_ s: String) -> URL? {
@@ -157,10 +187,13 @@ nonisolated struct HTTPSender: ExportSender {
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw SenderError.missingEndpoint }
         guard let primary = Self.validatedURL(trimmed) else {
-            if let u = URL(string: trimmed), u.scheme != nil, u.scheme?.lowercased() != "https" {
-                throw SenderError.insecureScheme(trimmed)
+            if Self.hasEmbeddedCredentials(trimmed) { throw SenderError.embeddedCredentials }
+            let parsed = URL(string: trimmed)
+            let host = parsed?.host.map(unbracketedHost)
+            if let parsed, parsed.scheme != nil, parsed.scheme?.lowercased() != "https" {
+                throw SenderError.insecureScheme(host: host)
             }
-            throw SenderError.invalidURL(trimmed)
+            throw SenderError.invalidURL(host: host)
         }
 
         let backup = backupEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -234,16 +267,17 @@ nonisolated struct HTTPSender: ExportSender {
         switch outcome {
         case .notStarted:
             throw CancellationError()
-        case .response(let body, let response):
+        case .response(let response):
+            // 只有完整收完响应（传输无错误结束）才会走到这里，2xx 才算成功。
             guard let http = response as? HTTPURLResponse else { throw SenderError.unconfirmedDelivery }
             guard (200...299).contains(http.statusCode) else {
-                throw SenderError.httpStatus(http.statusCode, body: String(data: body, encoding: .utf8))
+                throw SenderError.httpStatus(http.statusCode)
             }
             return SendReceipt(destination: destination, host: unbracketedHost(url.host ?? ""))
         case .failure(let error, let evidence):
             if let status = evidence.finalHTTPStatus {
                 if (200...299).contains(status) { throw SenderError.interruptedSuccessResponse(status) }
-                throw SenderError.httpStatus(status, body: nil)
+                throw SenderError.httpStatus(status)
             }
             let code = (error as? URLError)?.code
             if evidence.provesNeverConnected {
@@ -269,7 +303,8 @@ nonisolated struct HTTPSender: ExportSender {
 
 nonisolated enum POSTOutcome: Sendable {
     case notStarted
-    case response(Data, URLResponse)
+    /// 传输完整结束后的响应。响应体读完即丢弃，成功与失败都不保留。
+    case response(URLResponse)
     case failure(Error, POSTAttemptSummary)
 }
 
@@ -436,7 +471,8 @@ nonisolated final class NoRedirectDelegate: NSObject, URLSessionDataDelegate, Se
 
     private struct State: Sendable {
         var summary = POSTAttemptSummary()
-        var body = Data()
+        /// 已读取并丢弃的响应体字节数（测试用）；响应体本身从不保存。
+        var discardedBodyBytes = 0
         var completion: Completion = .pending
 
         mutating func observe(_ task: URLSessionTask) {
@@ -499,9 +535,13 @@ nonisolated final class NoRedirectDelegate: NSObject, URLSessionDataDelegate, Se
         guard recordsPostEvidence, !data.isEmpty else { return }
         state.withLock {
             $0.summary.receivedResponseCallback = true
-            $0.body.append(data)
+            // 响应照常读完，成功与否等传输结束再判断；内容不累计、不保留，只记字节数。
+            $0.discardedBodyBytes += data.count
         }
     }
+
+    /// 测试用：已读取并丢弃的响应体字节数。
+    var discardedResponseBodyBytes: Int { state.withLock { $0.discardedBodyBytes } }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
         guard recordsPostEvidence else { return }
@@ -533,11 +573,10 @@ nonisolated final class NoRedirectDelegate: NSObject, URLSessionDataDelegate, Se
             if let error {
                 outcome = .failure(error, state.summary)
             } else if let response = task.response {
-                outcome = .response(state.body, response)
+                outcome = .response(response)
             } else {
                 outcome = .failure(URLError(.badServerResponse), state.summary)
             }
-            state.body = Data()
             let previous = state.completion
             state.completion = .finished(outcome)
             if case .waiting(let continuation) = previous { return (continuation, outcome) }

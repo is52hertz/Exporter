@@ -20,11 +20,11 @@ struct SettingsDraftTests {
 
     /// 「取消」和下滑关闭都只是丢弃草稿（设置页消失时不写入任何项），后台配置不变。
     @Test(arguments: Dismissal.allCases)
-    func dismissingWithoutDoneNeverEnablesPush(_ dismissal: Dismissal) throws {
-        try withDefaults { defaults in
+    func dismissingWithoutDoneNeverEnablesPush(_ dismissal: Dismissal) async throws {
+        try await withDefaults { defaults in
             let settings = AppSettings(defaults: defaults)
             settings.selectedMetrics = [try #require(HealthMetric(rawValue: "stepCount"))]
-            #expect(settings.applyEndpointDraft(Self.saved))
+            #expect(settings.applyEndpointDraftSynchronously(Self.saved))
             let delivery = BackgroundDelivery(settings: settings, health: HealthKitManager())
             #expect(delivery.currentConfiguration() == nil)
             let reconfigured = trackReconfiguration(delivery)
@@ -56,8 +56,8 @@ struct SettingsDraftTests {
         }
     }
 
-    @Test func doneEnablesPushTogetherWithTheAddressAndOtherEdits() throws {
-        try withDefaults { defaults in
+    @Test func doneEnablesPushTogetherWithTheAddressAndOtherEdits() async throws {
+        try await withDefaults { defaults in
             let settings = AppSettings(defaults: defaults)
             settings.selectedMetrics = [try #require(HealthMetric(rawValue: "stepCount"))]
             let delivery = BackgroundDelivery(settings: settings, health: HealthKitManager())
@@ -75,7 +75,7 @@ struct SettingsDraftTests {
             #expect(!settings.backgroundPushEnabled)
             #expect(!reconfigured.changed)
 
-            #expect(settings.applySettingsDraft(draft))
+            #expect(await settings.applySettingsDraft(draft))
             #expect(reconfigured.changed)
             #expect(settings.backgroundPushEnabled)
             #expect(settings.endpointDraft == Self.saved)
@@ -90,12 +90,12 @@ struct SettingsDraftTests {
         }
     }
 
-    @Test func turningPushOffIsImmediateAndCancelOrDoneNeverRestoresIt() throws {
+    @Test func turningPushOffIsImmediateAndCancelOrDoneNeverRestoresIt() async throws {
         for finish in ["cancel", "done", "reenableThenCancel"] {
-            try withDefaults { defaults in
+            try await withDefaults { defaults in
                 let settings = AppSettings(defaults: defaults)
                 settings.selectedMetrics = [try #require(HealthMetric(rawValue: "stepCount"))]
-                #expect(settings.applyEndpointDraft(Self.saved))
+                #expect(settings.applyEndpointDraftSynchronously(Self.saved))
                 settings.setBackgroundPushEnabled(true, with: Self.saved)
                 let delivery = BackgroundDelivery(settings: settings, health: HealthKitManager())
                 #expect(delivery.currentConfiguration() != nil)
@@ -108,7 +108,7 @@ struct SettingsDraftTests {
 
                 switch finish {
                 case "done":
-                    #expect(settings.applySettingsDraft(draft))
+                    #expect(await settings.applySettingsDraft(draft))
                 case "reenableThenCancel":
                     settings.setBackgroundPush(true, in: &draft)
                     #expect(settings.backgroundPushEnabled(applying: draft))
@@ -121,34 +121,34 @@ struct SettingsDraftTests {
         }
     }
 
-    @Test func doneDoesNotEnableWithoutAUsableAddressOrRestoreAnExternalDisable() throws {
-        try withDefaults { defaults in
+    @Test func doneDoesNotEnableWithoutAUsableAddressOrRestoreAnExternalDisable() async throws {
+        try await withDefaults { defaults in
             let settings = AppSettings(defaults: defaults)
-            #expect(settings.applyEndpointDraft(Self.saved))
+            #expect(settings.applyEndpointDraftSynchronously(Self.saved))
 
             // 暂存开启后把主地址清空（仅本机）：完成保存地址，但不开启推送。
             var draft = settings.makeSettingsDraft()
             settings.setBackgroundPush(true, in: &draft)
             draft.connection.endpoint = ""
             #expect(!settings.backgroundPushEnabled(applying: draft))
-            #expect(settings.applySettingsDraft(draft))
+            #expect(await settings.applySettingsDraft(draft))
             #expect(!settings.backgroundPushEnabled)
             #expect(!settings.hasEndpoint)
 
             // 打开设置时推送已开，期间被其他途径关闭：完成不会替用户重新开启。
-            #expect(settings.applyEndpointDraft(Self.saved))
+            #expect(settings.applyEndpointDraftSynchronously(Self.saved))
             settings.setBackgroundPushEnabled(true, with: Self.saved)
             let untouched = settings.makeSettingsDraft()
             settings.backgroundPushEnabled = false
-            #expect(settings.applySettingsDraft(untouched))
+            #expect(await settings.applySettingsDraft(untouched))
             #expect(!settings.backgroundPushEnabled)
         }
     }
 
     // MARK: 所选指标的读取
 
-    @Test func freshInstallSelectsAllWithoutPausingAndPersistsTheSelection() throws {
-        try withDefaults { defaults in
+    @Test func freshInstallSelectsAllWithoutPausingAndPersistsTheSelection() async throws {
+        try await withDefaults { defaults in
             let settings = AppSettings(defaults: defaults)
             #expect(settings.selectedMetrics == Set(HealthMetric.registered))
             #expect(!settings.backgroundPushEnabled)
@@ -156,7 +156,7 @@ struct SettingsDraftTests {
             #expect(Set(defaults.stringArray(forKey: "settings.selectedMetrics") ?? []).count == HealthMetric.registered.count)
 
             // 之后开启推送并重启：已有显式选择，不会被当作旧版暂停。
-            #expect(settings.applyEndpointDraft(Self.saved))
+            #expect(settings.applyEndpointDraftSynchronously(Self.saved))
             settings.setBackgroundPushEnabled(true, with: Self.saved)
             let relaunched = AppSettings(defaults: defaults)
             #expect(relaunched.backgroundPushEnabled)
@@ -165,8 +165,8 @@ struct SettingsDraftTests {
     }
 
     /// 首次升级：旧版开了推送但从未保存选择（缺键），无法确认原范围，暂停推送并要求复核。
-    @Test func upgradeWithoutSavedSelectionPausesPushUntilReenabled() throws {
-        try withDefaults { defaults in
+    @Test func upgradeWithoutSavedSelectionPausesPushUntilReenabled() async throws {
+        try await withDefaults { defaults in
             defaults.set(["settings.endpoint": "https://saved.test/hook", "settings.backupEndpoint": "",
                           "settings.authHeader": ""], forKey: "settings.endpointConfiguration")
             defaults.set(true, forKey: "settings.backgroundPushEnabled")
@@ -187,7 +187,7 @@ struct SettingsDraftTests {
             relaunched.selectedMetrics = [try #require(HealthMetric(rawValue: "stepCount"))]
             var draft = relaunched.makeSettingsDraft()
             relaunched.setBackgroundPush(true, in: &draft)
-            #expect(relaunched.applySettingsDraft(draft))
+            #expect(await relaunched.applySettingsDraft(draft))
             #expect(relaunched.backgroundPushEnabled)
             #expect(!relaunched.backgroundPushNeedsReview)
             let again = AppSettings(defaults: defaults)
@@ -199,8 +199,8 @@ struct SettingsDraftTests {
 
     /// 写回选择后、关闭推送前被杀：「需复核」已落盘、推送开关仍为开、选择已写回。
     /// 重启后不得恢复推送，用户仍看到复核提示。
-    @Test func interruptedPauseNeverResumesPushOnRelaunch() throws {
-        try withDefaults { defaults in
+    @Test func interruptedPauseNeverResumesPushOnRelaunch() async throws {
+        try await withDefaults { defaults in
             defaults.set(["settings.endpoint": "https://saved.test/hook", "settings.backupEndpoint": "",
                           "settings.authHeader": ""], forKey: "settings.endpointConfiguration")
             defaults.set(true, forKey: "settings.backgroundPushEnabled")
@@ -221,10 +221,10 @@ struct SettingsDraftTests {
     }
 
     /// 较早中断：只写了「需复核」，缺键或损坏值仍在、推送仍开。重启继续暂停并完成写回。
-    @Test func pauseInterruptedBeforeWriteBackStaysPaused() throws {
+    @Test func pauseInterruptedBeforeWriteBackStaysPaused() async throws {
         let stored: [Any?] = [nil, ["stepCount", 42] as [Any]]
         for value in stored {
-            try withDefaults { defaults in
+            try await withDefaults { defaults in
                 defaults.set(true, forKey: "settings.backgroundPushEnabled")
                 defaults.set(true, forKey: "settings.backgroundPushNeedsReview")
                 if let value { defaults.set(value, forKey: "settings.selectedMetrics") }
@@ -240,8 +240,8 @@ struct SettingsDraftTests {
         }
     }
 
-    @Test func missingSelectionWithPushOffKeepsTheDefaultWithoutReview() throws {
-        try withDefaults { defaults in
+    @Test func missingSelectionWithPushOffKeepsTheDefaultWithoutReview() async throws {
+        try await withDefaults { defaults in
             defaults.set(["settings.endpoint": "https://saved.test/hook", "settings.backupEndpoint": "",
                           "settings.authHeader": ""], forKey: "settings.endpointConfiguration")
             let settings = AppSettings(defaults: defaults)
@@ -252,7 +252,7 @@ struct SettingsDraftTests {
     }
 
     /// 损坏值（混合类型 / 非数组）：只保留可识别的已知指标，不退回全选，并暂停推送。
-    @Test func unreadableSelectionKeepsOnlyKnownEntriesAndPausesPush() throws {
+    @Test func unreadableSelectionKeepsOnlyKnownEntriesAndPausesPush() async throws {
         let step = try #require(HealthMetric(rawValue: "stepCount"))
         let cases: [(Any, Set<HealthMetric>)] = [
             (["stepCount", 42, "unknownFutureMetric"] as [Any], [step]),
@@ -261,7 +261,7 @@ struct SettingsDraftTests {
             (Data([0x01]), []),
         ]
         for (stored, expected) in cases {
-            try withDefaults { defaults in
+            try await withDefaults { defaults in
                 defaults.set(true, forKey: "settings.backgroundPushEnabled")
                 defaults.set(stored, forKey: "settings.selectedMetrics")
 
@@ -279,11 +279,11 @@ struct SettingsDraftTests {
     }
 
     /// 可读的字符串数组：丢弃未知 id 只会缩小范围，不暂停；合法空数组保持为空。
-    @Test func readableSelectionDropsUnknownIDsAndKeepsAnEmptySelection() throws {
+    @Test func readableSelectionDropsUnknownIDsAndKeepsAnEmptySelection() async throws {
         let step = try #require(HealthMetric(rawValue: "stepCount"))
         for (stored, expected) in [(["stepCount", "unknownFutureMetric"], Set([step])), ([], []),
                                    (["unknownFutureMetric"], [])] as [([String], Set<HealthMetric>)] {
-            try withDefaults { defaults in
+            try await withDefaults { defaults in
                 defaults.set(true, forKey: "settings.backgroundPushEnabled")
                 defaults.set(stored, forKey: "settings.selectedMetrics")
 
@@ -310,10 +310,10 @@ struct SettingsDraftTests {
         return probe
     }
 
-    private func withDefaults(_ body: (UserDefaults) throws -> Void) throws {
+    private func withDefaults(_ body: (UserDefaults) async throws -> Void) async throws {
         let suite = "SettingsDraftTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        try body(defaults)
+        try await body(defaults)
     }
 }

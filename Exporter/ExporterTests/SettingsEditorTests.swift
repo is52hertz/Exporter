@@ -47,7 +47,7 @@ struct SettingsEditorTests {
             #expect(!editor.isEnablingNotifications)
             #expect(editor.draft.backgroundNotificationMode == .failures)
             #expect(editor.canSave)
-            #expect(editor.save())
+            #expect(await editor.save())
             #expect(settings.backgroundNotificationMode == .failures)
             #expect(AppSettings(defaults: defaults).backgroundNotificationMode == .failures)
         }
@@ -68,7 +68,7 @@ struct SettingsEditorTests {
             await task.value
 
             #expect(editor.draft.backgroundNotificationMode == .failures)
-            #expect(editor.save())
+            #expect(await editor.save())
             #expect(settings.backgroundNotificationMode == .failures)
         }
     }
@@ -87,7 +87,7 @@ struct SettingsEditorTests {
             #expect(!editor.notificationsOn)
             #expect(!editor.notificationEnableFailed)
             #expect(editor.canSave)
-            #expect(editor.save())
+            #expect(await editor.save())
             #expect(settings.backgroundNotificationMode == .off)
             #expect(AppSettings(defaults: defaults).backgroundNotificationMode == .off)
         }
@@ -129,7 +129,7 @@ struct SettingsEditorTests {
             await task.value
 
             #expect(editor.draft.backgroundNotificationMode == .off)
-            #expect(editor.save())
+            #expect(await editor.save())
             #expect(!settings.backgroundPushEnabled)
             #expect(settings.backgroundNotificationMode == .off)
         }
@@ -146,7 +146,7 @@ struct SettingsEditorTests {
         #expect(editor.isEnablingNotifications)
         #expect(editor.notificationsOn)
         #expect(!editor.canSave)
-        #expect(!editor.save())
+        #expect(await editor.save() == false)
         #expect(settings.backgroundNotificationMode == .off)
     }
 
@@ -155,7 +155,7 @@ struct SettingsEditorTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let settings = AppSettings(defaults: defaults)
-        #expect(settings.applyEndpointDraft(Self.saved))
+        #expect(settings.applyEndpointDraftSynchronously(Self.saved))
         settings.setBackgroundPushEnabled(true, with: Self.saved)
         #expect(settings.backgroundPushEnabled)
         try await body(settings, defaults)

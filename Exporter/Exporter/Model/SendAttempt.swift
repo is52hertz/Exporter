@@ -11,11 +11,11 @@ nonisolated struct SendAttempt: Codable, Equatable, Sendable {
         init?(sendError error: Error) {
             guard !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return nil }
             switch error as? SenderError {
-            case .missingEndpoint?, .invalidURL(_)?, .insecureScheme(_)?, .invalidBackupEndpoint?:
+            case .missingEndpoint?, .invalidURL(_)?, .insecureScheme(_)?, .embeddedCredentials?, .invalidBackupEndpoint?:
                 return nil
             case .unconfirmedDelivery?, .interruptedSuccessResponse(_)?:
                 self = .deliveryUnconfirmed
-            case .httpStatus(let code, _)?:
+            case .httpStatus(let code)?:
                 self = .failure(httpStatus: code)
             default:
                 self = .failure(httpStatus: nil)

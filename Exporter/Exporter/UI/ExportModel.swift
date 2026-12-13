@@ -541,17 +541,11 @@ final class ExportModel {
     func send() async {
         guard showPreview, !isWorking, !Task.isCancelled else { return }
         clearManualSendFeedback()
-        guard settings.hasEndpoint else {
-            errorMessage = "未配置 API endpoint，可在设置中填写，或使用分享导出。"
-            return
-        }
-        guard let fileURL = exportFileURL else {
-            errorMessage = "没有可发送的数据，请先读取。"
-            return
-        }
-        errorMessage = nil
-        let sentSampleCount = sampleCount
+        // 第一次 await 之前就占用发送状态并记下这次尝试对应的预览文件和条数：
+        // 等钥匙串期间连点不会再发起一次，关闭预览或换成另一份导出后，这次尝试就作废。
         let attemptID = UUID()
+        let attemptFileURL = exportFileURL
+        let sentSampleCount = sampleCount
         manualFeedbackAttemptID = attemptID
         isWorking = true
         isSending = true
@@ -560,6 +554,26 @@ final class ExportModel {
             isSending = false
             isWorking = false
         }
+        // 已配置的地址与鉴权读不出（如设备锁定）、仍在读取或旧配置损坏时停止发送，不退回无鉴权或旧地址。
+        if settings.isEndpointRecordUnavailable {
+            let available = await settings.reloadEndpointRecordIfNeeded()
+            // 等待期间预览已关闭、换了文件或任务被取消：既不发送，也不弹出属于旧预览的错误。
+            guard manualFeedbackAttemptID == attemptID, showPreview, exportFileURL == attemptFileURL,
+                  !Task.isCancelled else { return }
+            guard available else {
+                errorMessage = settings.endpointRecordMessage ?? AppSettings.endpointRecordUnavailableMessage
+                return
+            }
+        }
+        guard settings.hasEndpoint else {
+            errorMessage = "未配置 API endpoint，可在设置中填写，或使用分享导出。"
+            return
+        }
+        guard let fileURL = attemptFileURL else {
+            errorMessage = "没有可发送的数据，请先读取。"
+            return
+        }
+        errorMessage = nil
         var transportInvoked = false
         do {
             let sender = manualSender ?? HTTPSender(endpoint: settings.endpoint,

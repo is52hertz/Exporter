@@ -107,7 +107,7 @@ struct ManualSendFeedbackTests {
         let body = "private server response"
         let error: SenderError = interruptedSuccess
             ? .interruptedSuccessResponse(200)
-            : .httpStatus(500, body: body)
+            : .httpStatus(500)
         let fixture = try Fixture(sender: StubSender { _ in throw error })
         defer { fixture.cleanUp() }
         fixture.model.settings.authorizationHeader = "Bearer secret-fixture"
