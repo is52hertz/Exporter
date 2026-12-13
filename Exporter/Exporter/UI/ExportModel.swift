@@ -141,13 +141,9 @@ final class ExportModel {
     func proceedAuthorization() async {
         errorMessage = nil
         do {
-            let missed = try await health.requestAuthorization(for: HealthMetric.registered)
+            let outcome = try await health.requestAuthorization(for: HealthMetric.registered)
             settings.hasRequestedAuthorization = true
-            if missed.isEmpty {
-                statusMessage = "授权流程已完成。"
-            } else {
-                errorMessage = Self.missedPanelsMessage(missed)
-            }
+            apply(outcome, firstRun: true)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -155,21 +151,38 @@ final class ExportModel {
         await reprobeKnownCategories()
     }
 
-    /// 授权已决后补开用药记录、验光处方面板（标准健康数据面板系统不会再弹）。
+    /// 授权已决后补开用药记录、验光处方面板（标准健康数据面板系统不会再弹，也不重走）。
     func requestPerObjectAuthorizationAgain() async {
         errorMessage = nil
-        let missed = await health.requestPerObjectAuthorizations(for: HealthMetric.registered)
-        if missed.isEmpty {
-            statusMessage = "用药记录和验光处方的授权已更新。"
-        } else {
-            errorMessage = "「\(missed.joined(separator: "」「"))」授权面板没有弹出，请稍后再试。"
-        }
+        let outcome = await health.requestPerObjectAuthorizations(for: HealthMetric.registered)
+        apply(outcome, firstRun: false)
         await reprobeKnownCategories()
     }
 
-    /// 逐对象授权面板没弹出时的提示。internal：供单测断言文案。
-    nonisolated static func missedPanelsMessage(_ names: [String]) -> String {
-        "健康数据授权已完成，但「\(names.joined(separator: "」「"))」授权面板没有弹出。可以稍后在「健康」App → 共享 → App → Exporter 中调整。"
+    private func apply(_ outcome: PerObjectAuthSequencer.Outcome, firstRun: Bool) {
+        switch Self.authorizationFeedback(outcome, firstRun: firstRun) {
+        case .status(let text): statusMessage = text
+        case .error(let text): errorMessage = text
+        }
+    }
+
+    enum AuthorizationFeedback: Equatable {
+        case status(String)
+        case error(String)
+    }
+
+    /// 授权结果对应的提示。internal：供单测断言文案。
+    static func authorizationFeedback(_ outcome: PerObjectAuthSequencer.Outcome, firstRun: Bool) -> AuthorizationFeedback {
+        switch outcome {
+        case .completed:
+            return .status(firstRun ? "授权流程已完成。" : "用药记录和验光处方的授权已更新。")
+        case .busy:
+            return .error("上一个授权请求还没有结束，请稍后再试。如果一直这样，可以重新打开 App。")
+        case .unconfirmed(let names):
+            let list = "「" + names.joined(separator: "」「") + "」"
+            let prefix = firstRun ? "健康数据授权已完成，但" : ""
+            return .error("\(prefix)未能确认\(list)的授权是否完成。可以稍后点「健康权限已设置」，选择「选择用药记录和验光处方」再试。")
+        }
     }
 
     func openSystemSettings() {

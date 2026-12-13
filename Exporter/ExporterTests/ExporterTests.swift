@@ -72,13 +72,9 @@ struct CatalogTests {
         }
     }
 
-    @Test func perObjectPanelNamesAndMissedMessage() {
-        // 逐对象面板没弹出时要明确告诉用户是哪几个，不能再悄悄吞掉。
+    @Test func perObjectPanelNames() {
         #expect(HealthKitManager.perObjectDisplayName(HKObjectType.userAnnotatedMedicationType()) == "用药记录")
         #expect(HealthKitManager.perObjectDisplayName(HKObjectType.visionPrescriptionType()) == "验光处方")
-        let message = ExportModel.missedPanelsMessage(["用药记录", "验光处方"])
-        #expect(message.contains("「用药记录」「验光处方」"))
-        #expect(message.hasPrefix("健康数据授权已完成"))
     }
 
     @Test func perObjectAuthTypesExcludedFromStandardReadSet() throws {
