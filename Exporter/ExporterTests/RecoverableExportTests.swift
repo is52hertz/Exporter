@@ -884,3 +884,138 @@ struct RecoverySafetyTests {
         #expect(settings.lastSyncDate == lastSync)
     }
 }
+
+// MARK: - 确认作废、失败后的目标行、未确认记录溢出（Sol 663）
+
+@MainActor
+struct RecoveryStaleConfirmationTests {
+    /// 原 A，确认「发往 B」后设置改回 A：旧确认不发（不当成点了「发往 A」），回到预览；之后用户自己点发送照常发 A。
+    @Test func confirmationForBDoesNotSendAfterRevertingToA() async throws {
+        let roles = RoleSender([.init(roles: [.primary], error: SenderError.httpStatus(500))])
+        let f = try RecoveryFixture([], roles: roles)
+        defer { f.cleanUp() }
+        _ = try await f.exportSendFailAndClose()
+        let original = f.settings.endpoint
+        f.settings.endpoint = "https://b.example.test/hook"
+        await f.model.reopenRecoverableExport()
+        await f.model.send()
+        let toB = try #require(f.model.pendingAddressChange)
+
+        f.settings.endpoint = original
+        await f.model.send(confirmingAddressChange: toB)
+        #expect(roles.endpoints.count == 1, "旧确认触发的发送为 0")
+        #expect(f.model.pendingAddressChange == nil)
+        #expect(f.model.showPreview)
+        #expect(f.model.previewAddressLines == ["本次将发送到：receiver.example.test"])
+
+        await f.model.send()
+        #expect(roles.endpoints.count == 2)
+        #expect(roles.endpoints.last == original)
+    }
+
+    /// 只改备用地址再恢复（先加后删、先删后恢复）：旧确认不发；之后点发送按原配置照常发。
+    @Test(arguments: [("", "https://b.example.test/hook"), ("https://b.example.test/hook", "")])
+    func backupOnlyChangeThenRestoredDoesNotSendOnTheStaleConfirmation(original: String, changed: String) async throws {
+        let roles = RoleSender([.init(roles: [.primary], error: SenderError.httpStatus(500))])
+        let f = try RecoveryFixture([], roles: roles, backup: original)
+        defer { f.cleanUp() }
+        _ = try await f.exportSendFailAndClose()
+        f.settings.backupEndpoint = changed
+        await f.model.reopenRecoverableExport()
+        await f.model.send()
+        let stale = try #require(f.model.pendingAddressChange)
+
+        f.settings.backupEndpoint = original
+        await f.model.send(confirmingAddressChange: stale)
+        #expect(roles.endpoints.count == 1, "旧确认触发的发送为 0")
+        #expect(f.model.pendingAddressChange == nil)
+
+        await f.model.send()
+        #expect(roles.endpoints.count == 2)
+        #expect(roles.backups.last == original)
+    }
+
+    /// 确认期间预览换成了另一份（不是保留的）文件：旧确认不发；新文件由用户自己点发送。
+    @Test func confirmationForAnotherFileDoesNotSend() async throws {
+        let roles = RoleSender([.init(roles: [.primary], error: SenderError.httpStatus(500))])
+        let f = try RecoveryFixture([], roles: roles)
+        defer { f.cleanUp() }
+        let kept = try await f.exportSendFailAndClose()
+        f.settings.endpoint = "https://b.example.test/hook"
+        await f.model.reopenRecoverableExport()
+        await f.model.send()
+        let stale = try #require(f.model.pendingAddressChange)
+
+        f.model.showPreview = false
+        let other = try await f.exportAndPreview()
+        #expect(other != kept)
+        await f.model.send(confirmingAddressChange: stale)
+        #expect(roles.endpoints.count == 1, "旧确认触发的发送为 0")
+        #expect(f.model.pendingAddressChange == nil)
+        #expect(f.settings.recoverableExport?.fileName == kept.lastPathComponent)
+
+        await f.model.send()
+        #expect(roles.endpoints.count == 2)
+        #expect(roles.endpoints.last == "https://b.example.test/hook")
+    }
+
+    /// A 未确认，改 B 并确认，B 明确失败：同页仍显示「本次将发送到：B」，A 的重复风险不消失。
+    @Test func targetLineStaysVisibleAfterAFailureInThePreview() async throws {
+        let roles = RoleSender([
+            .init(roles: [.primary], error: SenderError.unconfirmedDelivery),
+            .init(roles: [.primary], error: SenderError.httpStatus(401)),
+        ])
+        let f = try RecoveryFixture([], roles: roles)
+        defer { f.cleanUp() }
+        _ = try await f.exportAndPreview()
+        await f.model.send()
+        #expect(f.model.manualSendOutcome?.result == .deliveryUnconfirmed)
+        #expect(f.model.previewAddressLines == ["本次将发送到：receiver.example.test"], "未确认后也显示目标")
+
+        f.settings.endpoint = "https://b.example.test/hook"
+        #expect(f.model.previewAddressLines == ["原发送地址：receiver.example.test", "本次将发送到：b.example.test"])
+        await f.model.send()
+        let change = try #require(f.model.pendingAddressChange)
+        await f.model.send(confirmingAddressChange: change)
+        #expect(roles.endpoints.count == 2)
+        #expect(f.model.manualSendOutcome?.result == .failure)
+
+        let kept = try #require(f.settings.recoverableExport)
+        #expect(f.model.previewAddressLines == ["本次将发送到：b.example.test"], "失败后目标行仍在")
+        #expect(kept.hasDeliveryRisk)
+        #expect(RecoveryCopy.priorRiskLine(kept) == "这份文件之前在 receiver.example.test 未确认送达，再发可能重复。")
+    }
+
+    /// 第 5 组不同配置的未确认：只留最近 4 组，并记下「不完整」，可能收到的主机不再算全部已知；存取后保持。
+    @Test func overflowingUnconfirmedHistoryIsMarkedIncomplete() throws {
+        let suite = "RecoverableExportTests.overflow.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func attempt(_ index: Int) -> AttemptHosts {
+            AttemptHosts(configured: SendHosts(primary: "h\(index).example.test", backup: nil), attempted: .primary)
+        }
+        var kept = RecoverableExport.first(fileName: "HealthExport-overflow.json", attempt: attempt(1),
+                                           outcome: .deliveryUnconfirmed, at: Date(), sampleCount: 3, byteCount: 10)
+        for index in 2...4 {
+            kept = kept.recording(attempt(index), outcome: .deliveryUnconfirmed, at: Date(), sampleCount: 3, byteCount: 10)
+        }
+        #expect(kept.unconfirmedAttemptsTruncated == nil)
+        #expect(kept.possibleRecipients.allKnown, "4 组以内仍是全部")
+
+        kept = kept.recording(attempt(5), outcome: .deliveryUnconfirmed, at: Date(), sampleCount: 3, byteCount: 10)
+        let settings = AppSettings(defaults: defaults)
+        settings.recoverableExport = kept
+        let readBack = try #require(AppSettings(defaults: defaults).recoverableExport)
+        #expect(readBack == kept)
+        #expect(readBack.deliveryRisks.count == RecoverableExport.maxUnconfirmedAttempts)
+        #expect(readBack.unconfirmedAttemptsTruncated == true)
+        #expect(!readBack.possibleRecipients.allKnown)
+        #expect(RecoveryCopy.reopenedStatus(readBack) == "上次未确认送达的文件 · 再发可能重复")
+        #expect(RecoveryCopy.homeSubtitle(readBack) == "3 条样本")
+        #expect(RecoveryCopy.priorRiskLine(readBack) == "这份文件之前曾未确认送达，再发可能重复。")
+
+        // 之后的明确失败不清掉「不完整」。
+        let failed = readBack.recording(attempt(6), outcome: .failure, at: Date(), sampleCount: 3, byteCount: 10)
+        #expect(failed.unconfirmedAttemptsTruncated == true)
+    }
+}

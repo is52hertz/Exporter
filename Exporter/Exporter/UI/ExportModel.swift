@@ -920,6 +920,13 @@ final class ExportModel {
         return .valid(SendHosts(primary: SendHosts.normalized(primaryHost), backup: SendHosts.normalized(backupHost)))
     }
 
+    /// 预览底部的地址行：当前文件仍有待恢复标记时一直显示（重新打开时，以及同页发送失败或未确认之后），
+    /// 让用户看清本次会发到哪里；没有标记时为空。
+    var previewAddressLines: [String] {
+        guard let kept = recoverableExport(for: exportFileURL) else { return [] }
+        return RecoveryCopy.addressLines(original: kept.originalSendHosts, current: currentSendAddress)
+    }
+
     /// 重新打开的保留文件在当前地址状态下不能发：没有配置地址，或地址暂时读不出（发送按钮不可点）。
     var isRecoverableSendBlocked: Bool {
         guard isPreviewingRecoverableExport else { return false }
@@ -1147,9 +1154,18 @@ final class ExportModel {
         case (.regular(let count), _):
             byteCount = count
         }
-        // 重发保留的文件：总是发到当前设置的地址。与原发送时不同（或原发送地址未知）就先确认，
-        // 用户点「确认发送」才发；确认时的文件或地址和现在对不上（比如确认期间地址又改了）就重新确认。
-        if let change = sendAddressChange(for: fileURL), change != confirmed {
+        // 重发保留的文件：总是发到当前设置的地址。与原发送时不同（或原发送地址未知）就先确认，用户点「确认发送」才发。
+        let change = sendAddressChange(for: fileURL)
+        if let confirmed {
+            // 带着确认来的：只有当前文件、保留记录、当前主备地址和确认的内容仍完全对应才发。
+            // 对不上就绝不发：又有新的变化就重新确认；已改回原地址、文件不再是保留的那份或确认作废，
+            // 就回到预览（地址行按当前设置显示），等用户重新点发送。确认「发往 B」不能当成点了「发往 A」。
+            guard change == confirmed else {
+                pendingAddressChange = change
+                return
+            }
+        } else if let change {
+            // 普通点击：只有地址没变时才直接发。
             pendingAddressChange = change
             return
         }

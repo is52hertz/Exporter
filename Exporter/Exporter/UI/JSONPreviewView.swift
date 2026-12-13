@@ -133,41 +133,39 @@ struct JSONPreviewView: View {
     @ViewBuilder
     private var sendFeedback: some View {
         let kept = model.recoverableExport(for: model.exportFileURL)
-        if let outcome = model.manualSendOutcome {
-            let feedback = feedback(for: outcome.result)
+        let addressLines = model.previewAddressLines
+        if model.manualSendOutcome != nil || kept != nil {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: feedback.symbol)
-                        .foregroundStyle(feedback.color)
-                        .accessibilityHidden(true)
-                    Text(feedback.message)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(nil)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier(feedback.identifier)
+                if let outcome = model.manualSendOutcome {
+                    let feedback = feedback(for: outcome.result)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: feedback.symbol)
+                            .foregroundStyle(feedback.color)
+                            .accessibilityHidden(true)
+                        Text(feedback.message)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier(feedback.identifier)
+                    }
+                    // 本次明确失败，但这份文件之前曾未确认送达：新失败不遮掉旧的重复风险。
+                    if outcome.result == .failure, let kept, kept.hasDeliveryRisk {
+                        footnote(RecoveryCopy.priorRiskLine(kept), identifier: "preview.priorDeliveryRisk")
+                    }
+                    // 已导出 ≠ 已送达：只有确实为这份文件留下了待恢复记录时才说文件已保留。
+                    if outcome.fileKept {
+                        footnote(RecoveryCopy.fileKept, identifier: "preview.fileKept")
+                    }
+                } else if let kept {
+                    // 重新打开的保留文件：文件状态。
+                    footnote(RecoveryCopy.reopenedStatus(kept), identifier: "preview.recoveredFile")
                 }
-                // 本次明确失败，但这份文件之前曾未确认送达：新失败不遮掉旧的重复风险。
-                if outcome.result == .failure, let kept, kept.hasDeliveryRisk {
-                    footnote(RecoveryCopy.priorRiskLine(kept), identifier: "preview.priorDeliveryRisk")
-                }
-                // 已导出 ≠ 已送达：只有确实为这份文件留下了待恢复记录时才说文件已保留。
-                if outcome.fileKept {
-                    footnote(RecoveryCopy.fileKept, identifier: "preview.fileKept")
-                }
-            }
-            .font(.subheadline)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal)
-            .padding(.vertical, 8)
-        } else if let kept {
-            // 重新打开的保留文件：文件状态，以及按当前设置与原配置对比的地址行。
-            VStack(alignment: .leading, spacing: 4) {
-                footnote(RecoveryCopy.reopenedStatus(kept), identifier: "preview.recoveredFile")
-                ForEach(RecoveryCopy.addressLines(original: kept.originalSendHosts, current: model.currentSendAddress),
-                        id: \.self) { line in
+                // 仍有待恢复标记时，两种情况都显示本次会发到哪里（按当前设置与原配置对比）。
+                ForEach(addressLines, id: \.self) { line in
                     footnote(line, identifier: "preview.sendAddress")
                 }
             }
+            .font(.subheadline)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal)
             .padding(.vertical, 8)

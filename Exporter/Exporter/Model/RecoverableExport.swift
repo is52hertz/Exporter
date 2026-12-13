@@ -25,6 +25,8 @@ nonisolated struct RecoverableExport: Codable, Equatable, Sendable {
     /// 这份文件历次「结果未确认」的发送：文件层的重复风险，确认送达或标记被清除之前一直保留，
     /// 之后的明确失败不会抹掉。旧标记为 nil，按 `outcome` 推断。
     var unconfirmedAttempts: [AttemptHosts]? = nil
+    /// 未确认记录超过上限、丢掉过更早的记录：剩下的不是全部可能收到的主机。旧标记为 nil。
+    var unconfirmedAttemptsTruncated: Bool? = nil
     let sampleCount: Int
     let byteCount: Int
 
@@ -54,10 +56,11 @@ nonisolated struct RecoverableExport: Codable, Equatable, Sendable {
     /// 曾经结果未确认：再发可能重复。
     var hasDeliveryRisk: Bool { !deliveryRisks.isEmpty }
 
-    /// 可能已收到这份文件的主机（去重、按出现顺序）；任何一次说不清是哪一处时 allKnown 为 false。
+    /// 可能已收到这份文件的主机（去重、按出现顺序）；任何一次说不清是哪一处，
+    /// 或更早的记录因超过上限被丢掉时，allKnown 为 false（不把最近几次说成全部）。
     var possibleRecipients: (hosts: [String], allKnown: Bool) {
         var hosts: [String] = []
-        var allKnown = true
+        var allKnown = unconfirmedAttemptsTruncated != true
         for risk in deliveryRisks {
             guard let host = risk.possibleRecipient else {
                 allKnown = false
@@ -72,13 +75,18 @@ nonisolated struct RecoverableExport: Codable, Equatable, Sendable {
     func recording(_ attempt: AttemptHosts, outcome: Outcome, at date: Date,
                    sampleCount: Int, byteCount: Int) -> RecoverableExport {
         var risks = deliveryRisks
+        var truncated = unconfirmedAttemptsTruncated == true
         if outcome == .deliveryUnconfirmed, !risks.contains(attempt) {
             risks.append(attempt)
-            risks = Array(risks.suffix(Self.maxUnconfirmedAttempts))
+            if risks.count > Self.maxUnconfirmedAttempts {
+                risks = Array(risks.suffix(Self.maxUnconfirmedAttempts))
+                truncated = true
+            }
         }
         return RecoverableExport(fileName: fileName, keptAt: date, outcome: outcome,
                                  destinationHost: attempt.configured.primary, sendHosts: attempt.configured,
                                  attemptedRole: attempt.attempted, unconfirmedAttempts: risks,
+                                 unconfirmedAttemptsTruncated: truncated ? true : nil,
                                  sampleCount: sampleCount, byteCount: byteCount)
     }
 
