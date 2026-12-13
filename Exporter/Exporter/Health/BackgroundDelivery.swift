@@ -8,7 +8,7 @@ final class BackgroundDelivery {
     private let health: HealthKitManager
     private let defaults = UserDefaults.standard
     private let registrationKey = "backgroundDelivery.metrics"
-    private let logger = Logger(subsystem: "cn.Teethe.Exporter", category: "BackgroundDelivery")
+    private let logger = Logger(subsystem: "cn.Teethe.HealthExporter", category: "BackgroundDelivery")
     private var observers: [HealthMetric: HKObserverQuery] = [:]
     private var configuration: BackgroundPush.Configuration?
     private var configurationNeedsRefresh = false

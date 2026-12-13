@@ -18,7 +18,7 @@ final class BackgroundPush {
     private let commit: (HealthKitManager.FetchOutcome, SendReceipt) -> Void
     private let device: ExportDocument.DeviceInfo
     private let batchingDelay: Duration
-    private let logger = Logger(subsystem: "cn.Teethe.Exporter", category: "BackgroundPush")
+    private let logger = Logger(subsystem: "cn.Teethe.HealthExporter", category: "BackgroundPush")
     private var pending: [() -> Void] = []
     private var worker: Task<Void, Never>?
     private var activeStartAuthorization: POSTStartAuthorization?
