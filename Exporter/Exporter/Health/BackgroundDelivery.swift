@@ -60,7 +60,7 @@ final class BackgroundDelivery {
         },
         recordAttempt: { [settings] attempt in settings.lastSendAttempt = attempt },
         recordRead: { [settings] unreadable, date in settings.backgroundReadStatus.recordRead(unreadable, at: date) },
-        report: { [notifications] result in await notifications.report(result) },
+        report: { [notifications] result, isLive in await notifications.report(result, isLive: isLive) },
         device: .init(model: UIDevice.current.model,
                       os: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"),
         batchingDelay: environment.batchingDelay,

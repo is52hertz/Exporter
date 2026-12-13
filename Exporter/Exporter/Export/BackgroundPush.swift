@@ -40,7 +40,8 @@ final class BackgroundPush {
     private let recordAttempt: (SendAttempt) -> Void
     /// 读取结果单独记录（nil = 读取成功），不产生发送记录。
     private let recordRead: (BackgroundReadStatus.Unreadable?, Date) -> Void
-    private let report: (ResultNotice) async -> Void
+    /// 第二个参数：本轮是否仍有效（含时钟），供通知在异步等待之后、安排之前重新核对。
+    private let report: (ResultNotice, @escaping @MainActor () -> Bool) async -> Void
     private let encode: ([HealthSample], Bool) async -> Data
     private let batchingDelay: Duration
     private let deadline: Duration
@@ -52,6 +53,8 @@ final class BackgroundPush {
     private var pending: [Wake] = []
     private var worker: Task<Void, Never>?
     private var currentRound: Round?
+    /// 进行中的合并等待及其结束时刻。
+    private var coalescing: (wait: Task<Void, Never>, until: ContinuousClock.Instant)?
     private var activeStartAuthorization: POSTStartAuthorization?
 
     init(configuration: @escaping () -> Configuration?,
@@ -60,7 +63,7 @@ final class BackgroundPush {
          commit: @escaping (HealthKitManager.FetchOutcome, SendReceipt) -> Void,
          recordAttempt: @escaping (SendAttempt) -> Void = { _ in },
          recordRead: @escaping (BackgroundReadStatus.Unreadable?, Date) -> Void = { _, _ in },
-         report: @escaping (ResultNotice) async -> Void = { _ in },
+         report: @escaping (ResultNotice, @escaping @MainActor () -> Bool) async -> Void = { _, _ in },
          encode: (([HealthSample], Bool) async -> Data)? = nil,
          device: ExportDocument.DeviceInfo,
          batchingDelay: Duration = .seconds(2),
@@ -138,6 +141,8 @@ final class BackgroundPush {
             return nil
         }
         pending.append(wake)
+        // 合并等待会把这个唤醒拖过期限：提前结束等待，立即开始。
+        if let coalescing, wake.deadline <= coalescing.until { coalescing.wait.cancel() }
         if worker == nil {
             worker = Task { await drain() }
         }
@@ -176,25 +181,31 @@ final class BackgroundPush {
             if !pending.isEmpty { worker = Task { await drain() } }
         }
         while !pending.isEmpty, !Task.isCancelled {
-            // 期限取这批里最早的唤醒期限；排在上一轮后面的唤醒剩余时间更少，合并等待也不超过期限。
-            let roundDeadline = pending.map(\.deadline).min()!
-            let remaining = now().duration(to: roundDeadline)
-            if remaining > .zero {
-                do {
-                    try await Task.sleep(for: min(batchingDelay, remaining))
-                } catch {
-                    return
-                }
+            // 合并等待：只有排队的唤醒都还剩超过一个窗口时才等；剩余时间不足窗口就直接开始。
+            // 等待期间来了剩余时间不足的唤醒（如冷启动等了很久才入队），enqueue 会提前结束等待。
+            let windowEnd = now().advanced(by: batchingDelay)
+            if batchingDelay > .zero, windowEnd < pending.map(\.deadline).min()! {
+                let wait = Task { [waitForDeadline] in _ = try? await waitForDeadline(windowEnd) }
+                coalescing = (wait, windowEnd)
+                await withTaskCancellationHandler { await wait.value } onCancel: { wait.cancel() }
+                coalescing = nil
+                guard !Task.isCancelled else { return }
             }
             let batch = pending
             pending.removeAll()
-            let roundDeadlineNow = batch.map(\.deadline).min()!
-            // 期限已过（排队或主线程繁忙）就不再开始这一轮，直接结束回调。
-            guard now() < roundDeadlineNow else {
-                logger.notice("Background push wake reached its deadline before its round could start.")
-                batch.forEach { $0.complete() }
-                continue
+            // 按当下时钟逐个结束已过期的唤醒；期限只取仍有效的唤醒里最早的那个，
+            // 过期的旧唤醒不会让还有时间的新唤醒跟着跳过。
+            let current = now()
+            var live: [Wake] = []
+            for wake in batch where !wake.isCompleted {
+                if current < wake.deadline {
+                    live.append(wake)
+                } else {
+                    logger.notice("Background push wake reached its deadline before its round could start.")
+                    wake.complete()
+                }
             }
+            guard let roundDeadlineNow = live.map(\.deadline).min() else { continue }
             let round = Round(deadline: roundDeadlineNow, now: now)
             currentRound = round
             await round.run(waitingWith: waitForDeadline) { [weak self] round in
@@ -209,7 +220,7 @@ final class BackgroundPush {
                 if round.phase == .reading { recordRead(.interrupted, Date()) }
             }
             // Give the report its scheduling attempt before completing the HealthKit wakes.
-            batch.forEach { $0.complete() }
+            live.forEach { $0.complete() }
         }
     }
 
@@ -306,7 +317,7 @@ final class BackgroundPush {
             excluded.formUnion(outcome.skippedMetrics)
         }
         guard let notice, isCurrent(config, round) else { return }
-        await report(notice)
+        await report(notice, { [weak self] in self?.isCurrent(config, round) ?? false })
     }
 
     /// 读不出的范围：除读不出的项以外再没有读成功的指标就是「全部」，否则是其中几项。

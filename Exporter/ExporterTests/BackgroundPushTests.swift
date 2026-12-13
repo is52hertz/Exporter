@@ -466,6 +466,93 @@ struct BackgroundPushTests {
         fixture.expectProgress(advanced: false, receipt: nil)
     }
 
+    // MARK: 合并等待与逐个过期（Sol 648 · 1）
+
+    /// 唤醒只剩 1 秒（不足 2 秒的合并窗口）：不做合并等待，未过期就直接读取发送。
+    @Test func wakeWithLessThanTheWindowLeftReadsWithoutCoalescing() async throws {
+        let fixture = try Fixture()
+        fixture.batchingDelay = .seconds(2)
+        let deadline = fixture.clock.now.advanced(by: .seconds(1))
+        var completions = 0
+        await fixture.push.notify(deadline: deadline) { completions += 1 }?.value
+        #expect(completions == 1)
+        #expect(fixture.events == ["fetch", "send", "commit", "attempt", "report"])
+        #expect(fixture.deadlineControl.requested == [deadline], "只有本轮期限，没有合并等待")
+        fixture.expectProgress(advanced: true, receipt: fixture.receipt)
+    }
+
+    /// 合并等待期间，队中较早的 A 按测试时钟过期、B 仍有效：A、B 各结束一次，B 照常读取，本轮期限是 B 自己的。
+    @Test func expiredOlderWakeDoesNotMakeAValidNewerWakeSkip() async throws {
+        let fixture = try Fixture()
+        fixture.batchingDelay = .seconds(2)
+        let t0 = fixture.clock.now
+        let deadlineB = t0.advanced(by: .seconds(25))
+        let deadlineA = t0.advanced(by: .seconds(3))
+        var completions: [String: Int] = [:]
+        let worker = fixture.push.notify(deadline: deadlineB) {
+            completions["B", default: 0] += 1
+            fixture.events.append("complete-B")
+        }
+        await fixture.deadlineControl.untilWaiting(1)
+        #expect(fixture.deadlineControl.requested == [t0.advanced(by: .seconds(2))], "B 在合并等待")
+        fixture.push.notify(deadline: deadlineA) {
+            completions["A", default: 0] += 1
+            fixture.events.append("complete-A")
+        }
+        fixture.clock.advance(by: .seconds(5))
+        fixture.deadlineControl.expire(through: t0.advanced(by: .seconds(2)))
+        await worker?.value
+
+        #expect(completions == ["A": 1, "B": 1])
+        #expect(fixture.events == ["complete-A", "fetch", "send", "commit", "attempt", "report", "complete-B"])
+        #expect(fixture.deadlineControl.requested.last == deadlineB, "本轮期限取仍有效的 B")
+        fixture.expectProgress(advanced: true, receipt: fixture.receipt)
+    }
+
+    /// 合并等待期间来了只剩 1 秒的唤醒：立即结束等待开始本轮，不把它拖过期限。
+    @Test func shortWakeArrivingDuringTheWindowEndsTheWaitEarly() async throws {
+        let fixture = try Fixture()
+        fixture.batchingDelay = .seconds(2)
+        let t0 = fixture.clock.now
+        var completions = 0
+        let worker = fixture.push.notify(deadline: t0.advanced(by: .seconds(25))) { completions += 1 }
+        await fixture.deadlineControl.untilWaiting(1)
+        let short = t0.advanced(by: .seconds(1))
+        fixture.push.notify(deadline: short) { completions += 1 }
+        await worker?.value
+        #expect(completions == 2)
+        #expect(fixture.events.filter { $0 == "fetch" }.count == 1)
+        #expect(fixture.deadlineControl.requested == [t0.advanced(by: .seconds(2)), short],
+                "合并等待被提前结束，本轮期限是较短的那个")
+    }
+
+    // MARK: 通知按本轮有效性（含时钟）复核（Sol 648 · 2）
+
+    /// 通知还在等时，时钟已过期限但计时任务没运行：交给通知的有效性判断已经为假；期限前完成的发送和进度保留。
+    @Test func reportSeesExpiryByClockBeforeTheWatchdogRuns() async throws {
+        let fixture = try Fixture()
+        let gate = Gate()
+        var liveBefore: Bool?
+        var liveAfter: Bool?
+        fixture.reportOverride = { _, isLive in
+            liveBefore = isLive()
+            await gate.wait()
+            liveAfter = isLive()
+        }
+        var completions = 0
+        let worker = fixture.push.notify { completions += 1 }
+        await gate.untilWaiting(1)
+        fixture.clock.advance(by: .seconds(26))
+        gate.open()
+        await worker?.value
+        #expect(liveBefore == true)
+        #expect(liveAfter == false)
+        #expect(completions == 1)
+        #expect(fixture.deadlineControl.requested.count == 1, "计时任务从未被触发")
+        fixture.expectProgress(advanced: true, receipt: fixture.receipt)
+        #expect(fixture.settings.lastSendAttempt?.outcome == .success(sampleCount: 1, destination: .primary))
+    }
+
     /// 时钟已过期限但 watchdog 还没运行：主地址失败后不启动备用请求，不写发送记录。
     @Test func clockPastDeadlineBlocksBackupStartBeforeWatchdogRuns() async throws {
         let fixture = try Fixture()
@@ -847,6 +934,10 @@ struct BackgroundPushTests {
         let deadlineControl = ManualDeadline()
         let clock = TestClock()
         var deadline: Duration = BackgroundPush.roundDeadline
+        /// 合并等待窗口；默认不等。非零时等待也经 deadlineControl，由测试手动结束。
+        var batchingDelay: Duration = .zero
+        /// 替换默认的通知记录（例如接上真实的 BackgroundSendNotifications）。
+        var reportOverride: ((BackgroundPush.ResultNotice, @escaping @MainActor () -> Bool) async -> Void)?
         var pageSize = HealthKitManager.backgroundPageSize
         private var usesSavedSettings = false
         private lazy var delivery = BackgroundDelivery(settings: settings, health: HealthKitManager())
@@ -1023,7 +1114,8 @@ struct BackgroundPushTests {
                 settings.backgroundReadStatus.recordRead(unreadable, at: date)
                 reads.append(unreadable)
             },
-            report: { [unowned self] notice in
+            report: { [unowned self] notice, isLive in
+                if let reportOverride { return await reportOverride(notice, isLive) }
                 if hang == .notification {
                     await gate.wait()
                     events.append("late-report")
@@ -1041,7 +1133,7 @@ struct BackgroundPushTests {
                                                           includeUUID: includeUUID))
             },
             device: .init(model: "Simulator", os: "iOS"),
-            batchingDelay: .zero,
+            batchingDelay: batchingDelay,
             deadline: deadline,
             waitForDeadline: { [deadlineControl] instant in try await deadlineControl.wait(until: instant) },
             now: clock.read,

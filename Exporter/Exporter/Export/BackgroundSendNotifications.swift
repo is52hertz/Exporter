@@ -54,8 +54,11 @@ final class BackgroundSendNotifications {
         try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
     }
 
-    func report(_ result: BackgroundPush.ResultNotice) async {
-        guard settings.backgroundPushEnabled, !Task.isCancelled else { return }
+    /// isLive：这次通知所属的推送轮是否仍有效（含单调时钟期限）。期限的计时任务可能晚于期限才运行，
+    /// 所以每次异步等待之后（查询权限、等上一条同类通知）和真正安排之前都重新核对；
+    /// 系统添加返回时才发现已到期，就按撤销处理，不把失败标记为已通知。
+    func report(_ result: BackgroundPush.ResultNotice, isLive: @escaping @MainActor () -> Bool = { true }) async {
+        guard settings.backgroundPushEnabled, !Task.isCancelled, isLive() else { return }
         let kind: Kind
         switch result {
         case .success, .splitSuccess:
@@ -68,14 +71,14 @@ final class BackgroundSendNotifications {
         }
 
         guard let revision = settings.backgroundNoticeRevision(for: kind),
-              await authorization() == .allowed, isCurrent(revision, for: kind) else { return }
+              await authorization() == .allowed, isCurrent(revision, for: kind), isLive() else { return }
         // Fixed IDs require an obsolete add to finish (and be removed) before a
         // replacement of that kind can be added. Recovery itself never waits here.
         while inFlightAdds[kind] != nil {
             await withCheckedContinuation { inFlightAdds[kind, default: []].append($0) }
-            guard isCurrent(revision, for: kind) else { return }
+            guard isCurrent(revision, for: kind), isLive() else { return }
         }
-        guard kind != .failure || settings.backgroundFailureNoticeIsEligible else { return }
+        guard kind != .failure || settings.backgroundFailureNoticeIsEligible, isLive() else { return }
         inFlightAdds[kind] = []
         defer { inFlightAdds.removeValue(forKey: kind)?.forEach { $0.resume() } }
 
@@ -86,7 +89,7 @@ final class BackgroundSendNotifications {
             // Withdraw again, before releasing the fixed identifier for a new add.
             if settings.backgroundNoticeRevision(for: kind) != revision {
                 removeNotice(request.identifier)
-            } else if Task.isCancelled {
+            } else if Task.isCancelled || !isLive() {
                 settings.revokeBackgroundNotices([kind])
             } else if kind == .failure {
                 settings.markBackgroundFailureNoticeScheduled()
