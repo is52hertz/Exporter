@@ -141,14 +141,23 @@ final class ExportModel {
     func proceedAuthorization() async {
         errorMessage = nil
         do {
-            try await health.requestAuthorization(for: HealthMetric.registered)
+            let missed = try await health.requestAuthorization(for: HealthMetric.registered)
             settings.hasRequestedAuthorization = true
-            statusMessage = "授权流程已完成。"
+            if missed.isEmpty {
+                statusMessage = "授权流程已完成。"
+            } else {
+                errorMessage = Self.missedPanelsMessage(missed)
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
         await refreshAuthorizationState()
         await reprobeKnownCategories()
+    }
+
+    /// 逐对象授权面板没弹出时的提示。internal：供单测断言文案。
+    nonisolated static func missedPanelsMessage(_ names: [String]) -> String {
+        "健康数据授权已完成，但「\(names.joined(separator: "」「"))」授权面板没有弹出。可以稍后在「健康」App → 共享 → App → Exporter 中调整。"
     }
 
     func openSystemSettings() {

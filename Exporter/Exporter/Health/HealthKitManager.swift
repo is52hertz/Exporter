@@ -10,6 +10,8 @@
 import Foundation
 #if canImport(HealthKit)
 import HealthKit
+import UIKit
+import os
 
 // MARK: - HealthMetric ↔ HealthKit 映射（仅在支持 HealthKit 的平台编译）
 
@@ -174,14 +176,86 @@ final class HealthKitManager {
         }
     }
 
-    func requestAuthorization(for metrics: [HealthMetric]) async throws {
+    /// 依次弹出标准授权面板和各逐对象授权面板。
+    /// 返回没能弹出（或请求出错）的逐对象面板名称；空数组表示全部正常走完。
+    /// 用户在某个面板里取消/拒绝不算失败，也不影响其余面板。
+    func requestAuthorization(for metrics: [HealthMetric]) async throws -> [String] {
         guard isHealthDataAvailable else { throw HealthError.unavailable }
         try await healthStore.requestAuthorization(toShare: [], read: Self.standardReadTypes(for: metrics))
-        // 逐对象类型逐个请求；用户拒绝/取消不影响其余授权。
-        for type in Self.perObjectAuthTargets(for: metrics) {
-            _ = try? await healthStore.requestPerObjectReadAuthorization(for: type, predicate: nil)
-        }
         hasRequestedAuthorization = true
+        var missed: [String] = []
+        for type in Self.perObjectAuthTargets(for: metrics) {
+            // 上一个系统面板回调时往往还在收起；此时立刻请求，系统会拒绝在它上面再弹新面板，
+            // 请求既不弹出也不返回。必须等 App 上没有任何弹层后再发起下一个。
+            await Self.waitForPresentationsToSettle()
+            if await !requestPerObjectAuthorization(for: type) {
+                missed.append(Self.perObjectDisplayName(type))
+            }
+        }
+        return missed
+    }
+
+    private static let authLogger = Logger(subsystem: "cn.Teethe.HealthExporter", category: "Authorization")
+
+    /// 逐对象面板的展示名（用于失败提示）。
+    nonisolated static func perObjectDisplayName(_ type: HKObjectType) -> String {
+        type == HKObjectType.userAnnotatedMedicationType() ? "用药记录" : "验光处方"
+    }
+
+    /// App 的任一窗口上是否正有弹层（系统授权面板、提示框、正在收起的弹层都算）。
+    private static var hasPresentation: Bool {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .contains { $0.rootViewController?.presentedViewController != nil }
+    }
+
+    /// 等到连续两次检查都没有弹层（最多约 5 秒），再留一点收尾时间。
+    private static func waitForPresentationsToSettle() async {
+        var clearChecks = 0
+        var polls = 0
+        while clearChecks < 2 && polls < 50 {
+            clearChecks = hasPresentation ? 0 : clearChecks + 1
+            polls += 1
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        try? await Task.sleep(for: .milliseconds(200))
+    }
+
+    /// 请求一个逐对象授权；返回 false 表示面板没有出现且请求迟迟不返回，或请求出错。
+    /// 系统面板出现后就一直等用户操作完；2 秒内既没弹出也没返回，就不再等这一个（无法取消它）。
+    private func requestPerObjectAuthorization(for type: HKObjectType) async -> Bool {
+        let name = Self.perObjectDisplayName(type)
+        let outcome = PerObjectOutcome()
+        let store = healthStore
+        let request = Task { @MainActor () -> Bool in
+            let ok: Bool
+            do {
+                try await store.requestPerObjectReadAuthorization(for: type, predicate: nil)
+                ok = true
+            } catch let error as HKError where error.code == .errorUserCanceled {
+                ok = true
+            } catch {
+                Self.authLogger.error("\(name, privacy: .public) per-object authorization failed: \(error.localizedDescription, privacy: .public)")
+                ok = false
+            }
+            outcome.result = ok
+            return ok
+        }
+        var polls = 0
+        while outcome.result == nil && !Self.hasPresentation && polls < 20 {
+            polls += 1
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        if outcome.result == nil && !Self.hasPresentation {
+            Self.authLogger.error("\(name, privacy: .public) per-object authorization sheet did not appear")
+            return false
+        }
+        return await request.value
+    }
+
+    @MainActor private final class PerObjectOutcome {
+        var result: Bool?
     }
 
     /// 系统是否还会为这些类型弹出授权面板。`.unnecessary` 表示已决，无法再弹。

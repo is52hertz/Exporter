@@ -72,6 +72,15 @@ struct CatalogTests {
         }
     }
 
+    @Test func perObjectPanelNamesAndMissedMessage() {
+        // 逐对象面板没弹出时要明确告诉用户是哪几个，不能再悄悄吞掉。
+        #expect(HealthKitManager.perObjectDisplayName(HKObjectType.userAnnotatedMedicationType()) == "用药记录")
+        #expect(HealthKitManager.perObjectDisplayName(HKObjectType.visionPrescriptionType()) == "验光处方")
+        let message = ExportModel.missedPanelsMessage(["用药记录", "验光处方"])
+        #expect(message.contains("「用药记录」「验光处方」"))
+        #expect(message.hasPrefix("健康数据授权已完成"))
+    }
+
     @Test func perObjectAuthTypesExcludedFromStandardReadSet() throws {
         // 守门测试：视力处方 / 用药剂量事件绝对不允许进入标准授权读集合。
         // 放进 requestAuthorization 或 getRequestStatusForAuthorization 的读集合
