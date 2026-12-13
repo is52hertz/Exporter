@@ -21,7 +21,31 @@ nonisolated enum JSONExporter {
         let rowCount = document.groups.reduce(0) { $0 + $1.rows.count }
         var out = String()
         out.reserveCapacity(rowCount * 56 + 2048)
+        emit(document, into: &out, flush: { _ in })
+        return out
+    }
 
+    static func encode(_ document: ExportDocument) -> Data {
+        Data(string(document).utf8)
+    }
+
+    /// 分块输出同一份文本：每攒够约 chunkSize 字节（按 UTF-8 计，只在完整片段之间切分）交给 sink 一次，
+    /// 最后一块可能更短。全部块按顺序拼接与 `string(_:)` 逐字节相同，用于流式写文件、不常驻整份文本。
+    static func write(_ document: ExportDocument, chunkSize: Int = 64 * 1024,
+                      to sink: (String) throws -> Void) throws {
+        var out = String()
+        out.reserveCapacity(min(max(chunkSize, 0), 1 << 20) + 1024)
+        try emit(document, into: &out) { buffer in
+            guard buffer.utf8.count >= chunkSize else { return }
+            try sink(buffer)
+            buffer.removeAll(keepingCapacity: true)
+        }
+        if !out.isEmpty { try sink(out) }
+    }
+
+    /// 唯一的排版实现。flush 在完整片段之间被调用，可以取走 out 中已写好的文本。
+    private static func emit(_ document: ExportDocument, into out: inout String,
+                             flush: (inout String) throws -> Void) rethrows {
         out += "{\n"
         out += "  \"schemaVersion\": \(document.schemaVersion),\n"
         out += "  \"exportedAt\": \(quoted(date: document.exportedAt)),\n"
@@ -33,23 +57,20 @@ nonisolated enum JSONExporter {
         }
         out += "  \"sources\": [\(document.sources.map(quoted).joined(separator: ", "))],\n"
         out += "  \"metrics\": {"
+        try flush(&out)
 
         for (groupIndex, group) in document.groups.enumerated() {
             out += groupIndex == 0 ? "\n" : ",\n"
-            append(group, to: &out)
+            try append(group, to: &out, flush: flush)
         }
         out += document.groups.isEmpty ? "}\n" : "\n  }\n"
         out += "}\n"
-        return out
-    }
-
-    static func encode(_ document: ExportDocument) -> Data {
-        Data(string(document).utf8)
     }
 
     // MARK: 组与行
 
-    private static func append(_ group: ExportDocument.MetricGroup, to out: inout String) {
+    private static func append(_ group: ExportDocument.MetricGroup, to out: inout String,
+                               flush: (inout String) throws -> Void) rethrows {
         let includesUUID = group.rows.contains { $0.uuid != nil }
         var columns = ["start", "durationSec", "value", "source"] + group.extraColumns
         if includesUUID { columns.append("uuid") }
@@ -80,6 +101,7 @@ nonisolated enum JSONExporter {
                 out += ", \(quoted(row.uuid ?? ""))"
             }
             out += "]"
+            try flush(&out)
         }
         out += group.rows.isEmpty ? "]\n" : "\n      ]\n"
         out += "    }"

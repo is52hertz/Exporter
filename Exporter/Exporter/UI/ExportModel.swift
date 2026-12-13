@@ -36,6 +36,8 @@ final class ExportModel {
     private(set) var isReading = false
     private var readTask: Task<Void, Never>?
     private var readID: UUID?
+    /// 仅供测试：每写完一块导出文件（参数为 .partial 暂存文件）在后台线程调用一次。
+    var afterArtifactChunk: (@Sendable (URL) -> Void)?
     var statusMessage: String?
     var errorMessage: String?
     var showPreview = false {
@@ -635,7 +637,8 @@ final class ExportModel {
                                                           range: range,
                                                           includeUUID: snapshot.includeUUID,
                                                           profile: profile,
-                                                          replacing: nil)
+                                                          replacing: nil,
+                                                          afterChunk: afterArtifactChunk)
             guard !Task.isCancelled else {
                 try? FileManager.default.removeItem(at: artifact.fileURL)
                 return noteReadingCancelled()
@@ -664,6 +667,9 @@ final class ExportModel {
             }
             statusMessage = message
             showPreview = true
+        } catch where Self.isCancellation(error) {
+            // 写文件期间取消：暂存文件已删除，上一份文件保留，不提交进度。
+            noteReadingCancelled()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -685,17 +691,22 @@ final class ExportModel {
     nonisolated private static let previewByteLimit = 64 * 1024
 
     /// 在后台线程序列化、写临时文件并裁出预览片段，避免阻塞主线程。
+    /// 文本分块写入同目录的暂存文件（不在内存里同时保留整份文本和它的二进制副本），
+    /// 写完后改名为正式文件；输出与 `JSONExporter.encode` 逐字节相同。
+    /// 调用方被取消时停止写入并删除暂存文件，抛出 `CancellationError`。
     nonisolated static func produceArtifact(samples: [HealthSample],
                                                     device: ExportDocument.DeviceInfo,
                                                     range: ExportDocument.ExportRange,
                                                     includeUUID: Bool,
                                                     profile: ExportProfile?,
-                                                    replacing previousURL: URL?) async throws -> ExportArtifact {
-        try await Task.detached(priority: .userInitiated) {
+                                                    replacing previousURL: URL?,
+                                                    exportedAt: Date = Date(),
+                                                    afterChunk: (@Sendable (URL) -> Void)? = nil) async throws -> ExportArtifact {
+        let work = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
             let document = ExportDocument(samples: samples, device: device,
                                           range: range, includeUUID: includeUUID,
-                                          profile: profile)
-            let data = JSONExporter.encode(document)
+                                          profile: profile, exportedAt: exportedAt)
 
             // 唯一文件名：同一秒内连续导出不会撞名；新文件写成功后才删旧文件，
             // 写失败时上一份可分享的文件仍在。
@@ -703,37 +714,79 @@ final class ExportModel {
                 .timeSeparator(.omitted).dateSeparator(.omitted).time(includingFractionalSeconds: false))
             let fileURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("HealthExport-\(stamp)-\(UUID().uuidString.prefix(8)).json")
-            try data.write(to: fileURL, options: .atomic)
+            let (byteCount, head) = try Self.writeChunked(document, to: fileURL, afterChunk: afterChunk)
             if let previousURL, previousURL != fileURL {
                 try? FileManager.default.removeItem(at: previousURL)
             }
 
-            let (snippet, truncated) = Self.makeSnippet(from: data)
+            let (snippet, truncated) = Self.makeSnippet(head: head, totalByteCount: byteCount)
             var counts: [(String, Int)] = []
             for group in document.groups {
                 counts.append((group.type, group.rows.count))
             }
             return ExportArtifact(fileURL: fileURL,
-                                  byteCount: data.count,
+                                  byteCount: byteCount,
                                   snippet: snippet,
                                   truncated: truncated,
                                   sampleCount: samples.count,
                                   metricCounts: counts.map { MetricCount(type: $0.0, count: $0.1) },
                                   dataStart: samples.first?.start,
                                   dataEnd: samples.last?.end)
-        }.value
+        }
+        // 分离任务不继承取消：把调用方（读取任务）的取消转给它。
+        return try await withTaskCancellationHandler {
+            try await work.value
+        } onCancel: {
+            work.cancel()
+        }
+    }
+
+    /// 分块写入同目录的暂存文件，完成后改名为 fileURL。每块之后检查取消。
+    /// 返回总字节数和开头最多 previewByteLimit + 1 字节（用于预览片段）。失败或取消时删除暂存文件。
+    nonisolated private static func writeChunked(_ document: ExportDocument, to fileURL: URL,
+                                                 afterChunk: (@Sendable (URL) -> Void)?) throws -> (Int, Data) {
+        let fileManager = FileManager.default
+        let partialURL = fileURL.appendingPathExtension("partial")
+        // 与原先 data.write(to:options: .atomic) 一样使用默认文件保护级别。
+        guard fileManager.createFile(atPath: partialURL.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: partialURL])
+        }
+        var byteCount = 0
+        var head = Data()
+        do {
+            let handle = try FileHandle(forWritingTo: partialURL)
+            defer { try? handle.close() }
+            try JSONExporter.write(document) { chunk in
+                let data = Data(chunk.utf8)
+                if head.count <= previewByteLimit {
+                    head.append(data.prefix(previewByteLimit + 1 - head.count))
+                }
+                try handle.write(contentsOf: data)
+                byteCount += data.count
+                afterChunk?(partialURL)
+                try Task.checkCancellation()
+            }
+            try handle.close()
+            try Task.checkCancellation()
+            try fileManager.moveItem(at: partialURL, to: fileURL)
+        } catch {
+            try? fileManager.removeItem(at: partialURL)
+            throw error
+        }
+        return (byteCount, head)
     }
 
     /// 取 JSON 开头若干 KB 作预览，按行边界截断，保证 UTF-8 合法。
-    nonisolated private static func makeSnippet(from data: Data) -> (String, Bool) {
-        guard data.count > previewByteLimit else {
-            return (String(decoding: data, as: UTF8.self), false)
+    /// head 是文件开头最多 previewByteLimit + 1 字节；不超过上限时就是整份内容。
+    nonisolated private static func makeSnippet(head: Data, totalByteCount: Int) -> (String, Bool) {
+        guard totalByteCount > previewByteLimit else {
+            return (String(decoding: head, as: UTF8.self), false)
         }
-        var head = data.prefix(previewByteLimit)
-        if let lastNewline = head.lastIndex(of: UInt8(ascii: "\n")) {
-            head = head[..<lastNewline]
+        var prefix = head.prefix(previewByteLimit)
+        if let lastNewline = prefix.lastIndex(of: UInt8(ascii: "\n")) {
+            prefix = prefix[..<lastNewline]
         }
-        return (String(decoding: head, as: UTF8.self), true)
+        return (String(decoding: prefix, as: UTF8.self), true)
     }
 
     // MARK: 发送
