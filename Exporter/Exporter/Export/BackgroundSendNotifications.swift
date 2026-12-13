@@ -5,7 +5,7 @@ import UserNotifications
 /// Reporting does not affect sends, anchors, or their receipts. No remote notification registration.
 @MainActor
 final class BackgroundSendNotifications {
-    enum Authorization: Equatable { case notDetermined, allowed, denied }
+    nonisolated enum Authorization: Equatable, Sendable { case notDetermined, allowed, denied }
 
     nonisolated static let successIdentifier = "push-success"
     nonisolated static let failureIdentifier = "push-failure"
@@ -14,22 +14,26 @@ final class BackgroundSendNotifications {
     private nonisolated static let revisionKey = "noticeRevision"
 
     private let settings: AppSettings
-    private let authorization: @MainActor () async -> Authorization
-    private let schedule: @MainActor (UNNotificationRequest) async throws -> Void
-    private let removeNotice: @MainActor (String) -> Void
-    private var inFlightAdds: [Kind: [CheckedContinuation<Void, Never>]] = [:]
+    private let center: SystemCenter
+    /// 每种通知一个固定 identifier、一条串行通道：撤回和添加都按排入顺序执行，且不在主线程。
+    private let lanes: [Kind: NoticeLane]
     private let logger = Logger(subsystem: "cn.Teethe.Exporter", category: "BackgroundSendNotifications")
 
-    /// 系统通知中心的三个入口。线上用 `.system`；测试注入假的，不碰真实的通知服务
-    /// （模拟器上它第一次回复可能要几十秒，撤回又是主线程上的同步调用）。
-    struct SystemCenter {
-        var authorization: @MainActor () async -> Authorization
-        var schedule: @MainActor (UNNotificationRequest) async throws -> Void
-        var removeNotice: @MainActor (String) -> Void
+    /// 系统通知中心的三个入口。线上用 `.system`；测试注入假的（可以很慢或卡住）。
+    /// 撤回是同步 XPC，通知服务慢时可能等几十秒，所以 schedule / removeNotice 只由 NoticeLane
+    /// 在该类通知自己的后台串行队列上调用，绝不在主线程。
+    nonisolated struct SystemCenter: Sendable {
+        var authorization: @MainActor @Sendable () async -> Authorization
+        /// 在通知队列上调用；completion 可在任意线程、任意时间调用一次。
+        var schedule: @Sendable (UNNotificationRequest, @escaping @Sendable ((any Error)?) -> Void) -> Void
+        /// 撤回尚未展示和已展示的通知。在通知队列上调用，可能阻塞。
+        var removeNotice: @Sendable (String) -> Void
 
         static let system = SystemCenter(
             authorization: { await BackgroundSendNotifications.authorizationStatus() },
-            schedule: { request in try await UNUserNotificationCenter.current().add(request) },
+            schedule: { request, completion in
+                UNUserNotificationCenter.current().add(request, withCompletionHandler: completion)
+            },
             removeNotice: { identifier in
                 let center = UNUserNotificationCenter.current()
                 center.removePendingNotificationRequests(withIdentifiers: [identifier])
@@ -37,23 +41,21 @@ final class BackgroundSendNotifications {
             })
     }
 
-    convenience init(settings: AppSettings, center: SystemCenter) {
-        self.init(settings: settings, authorization: center.authorization,
-                  schedule: center.schedule, removeNotice: center.removeNotice)
+    /// center 必须显式给出（线上传 `.system`），测试不会在不经意间接到真实通知中心。
+    init(settings: AppSettings, center: SystemCenter) {
+        self.settings = settings
+        self.center = center
+        let lanes = Dictionary(uniqueKeysWithValues: Kind.allCases.map { kind in
+            (kind, NoticeLane(identifier: BackgroundSendNotifications.identifier(for: kind), center: center))
+        })
+        self.lanes = lanes
+        // 关闭推送等撤销在主线程同步作废旧通知的版本号；系统撤回只排进通道，立即返回。
+        settings.onBackgroundNoticeRevoked = { kind in lanes[kind]?.remove() }
     }
 
-    /// 三个入口都必须显式给出（没有默认的系统实现），测试不会在不经意间接到真实通知中心。
-    init(settings: AppSettings,
-         authorization: @escaping @MainActor () async -> Authorization,
-         schedule: @escaping @MainActor (UNNotificationRequest) async throws -> Void,
-         removeNotice: @escaping @MainActor (String) -> Void) {
-        self.settings = settings
-        self.authorization = authorization
-        self.schedule = schedule
-        self.removeNotice = removeNotice
-        settings.onBackgroundNoticeRevoked = { kind in
-            removeNotice(BackgroundSendNotifications.identifier(for: kind))
-        }
+    /// 已排入的撤回和添加都结束后返回（测试用）。
+    func noticeCallsFinished() async {
+        for kind in Kind.allCases { await lanes[kind]?.idle() }
     }
 
     static func authorizationStatus() async -> Authorization {
@@ -72,7 +74,7 @@ final class BackgroundSendNotifications {
     }
 
     /// isLive：这次通知所属的推送轮是否仍有效（含单调时钟期限）。期限的计时任务可能晚于期限才运行，
-    /// 所以每次异步等待之后（查询权限、等上一条同类通知）和真正安排之前都重新核对；
+    /// 所以每次异步等待之后（查询权限、排到通道）和真正安排之前都重新核对；
     /// 系统添加返回时才发现已到期，就按撤销处理，不把失败标记为已通知。
     func report(_ result: BackgroundPush.ResultNotice, isLive: @escaping @MainActor () -> Bool = { true }) async {
         guard settings.backgroundPushEnabled, !Task.isCancelled, isLive() else { return }
@@ -88,28 +90,25 @@ final class BackgroundSendNotifications {
         }
 
         guard let revision = settings.backgroundNoticeRevision(for: kind),
-              await authorization() == .allowed, isCurrent(revision, for: kind), isLive() else { return }
-        // Fixed IDs require an obsolete add to finish (and be removed) before a
-        // replacement of that kind can be added. Recovery itself never waits here.
-        while inFlightAdds[kind] != nil {
-            await withCheckedContinuation { inFlightAdds[kind, default: []].append($0) }
-            guard isCurrent(revision, for: kind), isLive() else { return }
-        }
-        guard kind != .failure || settings.backgroundFailureNoticeIsEligible, isLive() else { return }
-        inFlightAdds[kind] = []
-        defer { inFlightAdds.removeValue(forKey: kind)?.forEach { $0.resume() } }
-
+              await center.authorization() == .allowed, isCurrent(revision, for: kind), isLive(),
+              let lane = lanes[kind] else { return }
         let request = Self.request(for: result, kind: kind, revision: revision)
         do {
-            try await schedule(request)
-            // The synchronous removal may have happened before iOS finished an in-flight add.
-            // Withdraw again, before releasing the fixed identifier for a new add.
-            if settings.backgroundNoticeRevision(for: kind) != revision {
-                removeNotice(request.identifier)
-            } else if Task.isCancelled || !isLive() {
-                settings.revokeBackgroundNotices([kind])
-            } else if kind == .failure {
-                settings.markBackgroundFailureNoticeScheduled()
+            // 固定 identifier：排在之前同类的撤回和添加之后（包括很久才返回的系统调用），
+            // 轮到时再核对版本号、本轮是否仍有效（任务未取消且 isLive）和失败是否已通知过。
+            // 推送轮的收尾不等这里：期限一到就结束，这里迟到的结果按下面的规则处理。
+            try await lane.withTurn {
+                guard isCurrent(revision, for: kind), isLive(),
+                      kind != .failure || settings.backgroundFailureNoticeIsEligible else { return }
+                try await lane.add(request)
+                // 添加期间被撤销：撤销时排入的系统撤回在这次添加之后执行，这里不用再撤。
+                guard settings.backgroundNoticeRevision(for: kind) == revision else { return }
+                if Task.isCancelled || !isLive() {
+                    // 本轮已结束（期限到或被撤销）才返回：撤回，不把失败记为已通知。
+                    settings.revokeBackgroundNotices([kind])
+                } else if kind == .failure {
+                    settings.markBackgroundFailureNoticeScheduled()
+                }
             }
         } catch {
             // Do not include the system error, which can carry request details.

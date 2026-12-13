@@ -16,7 +16,12 @@ struct BackgroundSendNotificationsTests {
         let fake = FakeNotificationCenter()
         let delivery = BackgroundDelivery(settings: settings, health: HealthKitManager(), environment: .forTests(fake))
         settings.backgroundPushEnabled = false
-        #expect(fake.removed == [BackgroundSendNotifications.successIdentifier, BackgroundSendNotifications.failureIdentifier])
+        // 撤回在通知通道的后台队列上执行，等它们返回再检查。
+        await fake.until("remove:\(BackgroundSendNotifications.successIdentifier)")
+        await fake.until("remove:\(BackgroundSendNotifications.failureIdentifier)")
+        #expect(fake.removed.sorted() == [BackgroundSendNotifications.successIdentifier,
+                                          BackgroundSendNotifications.failureIdentifier].sorted())
+        #expect(!fake.removalRanOnMainThread)
         withExtendedLifetime(delivery) {}
     }
 
@@ -27,6 +32,7 @@ struct BackgroundSendNotificationsTests {
         await fixture.notifications.report(.notConfirmed)
         await fixture.notifications.report(.success(sampleCount: 3, destination: .primary))
         #expect(fixture.authorizationChecks == 0)
+        await fixture.settle()
         #expect(fixture.removedNotices == [BackgroundSendNotifications.failureIdentifier])
         #expect(fixture.requests.isEmpty)
     }
@@ -45,6 +51,7 @@ struct BackgroundSendNotificationsTests {
         #expect(fixture.requests.first.flatMap(fixture.revision).flatMap(UUID.init(uuidString:)) != nil)
         let failure = try #require(fixture.requests.first)
         await fixture.notifications.report(.success(sampleCount: 3, destination: .primary))
+        await fixture.settle()
         #expect(fixture.removedNotices == [BackgroundSendNotifications.failureIdentifier])
         #expect(fixture.presentationOptions(for: failure).isEmpty)
         await fixture.notifications.report(.notConfirmed)
@@ -168,6 +175,7 @@ struct BackgroundSendNotificationsTests {
         gate.open()
         await report.value
         fixture.whileScheduling = nil
+        await fixture.settle()
 
         let added = try #require(fixture.requests.first)
         #expect(fixture.requests.count == 1)
@@ -221,6 +229,7 @@ struct BackgroundSendNotificationsTests {
         await fixture.notifications.report(.notConfirmed)
         fixture.whileScheduling = nil
         await fixture.notifications.report(.notConfirmed)
+        await fixture.settle()
         #expect(fixture.requests.map(\.identifier) == [BackgroundSendNotifications.failureIdentifier])
         #expect(fixture.removedNotices.isEmpty)
     }
@@ -231,10 +240,11 @@ struct BackgroundSendNotificationsTests {
         fixture.whileScheduling = { fixture.settings.backgroundNotificationMode = .failures }
         await fixture.notifications.report(.success(sampleCount: 3, destination: .primary))
         fixture.whileScheduling = nil
+        await fixture.settle()
         #expect(fixture.requests.map(\.identifier) == [BackgroundSendNotifications.successIdentifier])
-        #expect(fixture.removedNotices == [BackgroundSendNotifications.failureIdentifier,
-                                           BackgroundSendNotifications.successIdentifier,
-                                           BackgroundSendNotifications.successIdentifier])
+        // 退出时排入的撤回在这次添加返回之后执行；成功前先撤回旧的失败通知（另一条通道）。
+        #expect(fixture.center.events(for: BackgroundSendNotifications.successIdentifier) == ["add", "remove-start", "remove"])
+        #expect(fixture.center.events(for: BackgroundSendNotifications.failureIdentifier) == ["remove-start", "remove"])
         #expect(fixture.requests.allSatisfy { fixture.presentationOptions(for: $0).isEmpty })
     }
 
@@ -249,10 +259,12 @@ struct BackgroundSendNotificationsTests {
             let failure = try #require(fixture.requests.last)
             #expect(fixture.presentationOptions(for: success) == [.list])
             #expect(fixture.presentationOptions(for: failure) == [.banner, .list, .sound])
-            fixture.removedNotices.removeAll()
+            await fixture.settle()
+            fixture.center.clearEvents()
 
             let restore = change.apply(to: fixture.settings)
-            #expect(fixture.removedNotices == [success.identifier, failure.identifier], "\(change)")
+            await fixture.settle()
+            #expect(fixture.removedNotices.sorted() == [success.identifier, failure.identifier].sorted(), "\(change)")
             #expect(fixture.presentationOptions(for: success).isEmpty, "\(change)")
             #expect(fixture.presentationOptions(for: failure).isEmpty, "\(change)")
 
@@ -261,10 +273,10 @@ struct BackgroundSendNotificationsTests {
             #expect(fixture.presentationOptions(for: success).isEmpty, "\(change)")
             #expect(fixture.presentationOptions(for: failure).isEmpty, "\(change)")
             await fixture.notifications.report(.notConfirmed)
-            #expect(fixture.requests.count == 2, "\(change)")
+            #expect(fixture.requests.isEmpty, "\(change)")
             await fixture.notifications.report(.notConfirmed)
             let current = try #require(fixture.requests.last)
-            #expect(fixture.requests.count == 3, "\(change)")
+            #expect(fixture.requests.count == 1, "\(change)")
             #expect(fixture.presentationOptions(for: current) == [.banner, .list, .sound], "\(change)")
         }
     }
@@ -277,18 +289,20 @@ struct BackgroundSendNotificationsTests {
         await fixture.notifications.report(.notConfirmed)
         let success = try #require(fixture.requests.first)
         let failure = try #require(fixture.requests.last)
-        fixture.removedNotices.removeAll()
+        await fixture.settle()
+        fixture.center.clearEvents()
 
         fixture.settings.backgroundNotificationMode = .failures
         #expect(fixture.presentationOptions(for: success).isEmpty)
         #expect(fixture.presentationOptions(for: failure) == [.banner, .list, .sound])
         fixture.settings.backgroundNotificationMode = .all
+        await fixture.settle()
         #expect(fixture.removedNotices == [success.identifier])
         #expect(fixture.presentationOptions(for: success).isEmpty)
         #expect(fixture.presentationOptions(for: failure) == [.banner, .list, .sound])
         await fixture.notifications.report(.notConfirmed)
         await fixture.notifications.report(.notConfirmed)
-        #expect(fixture.requests.count == 2)
+        #expect(fixture.requests.isEmpty)
     }
 
     @Test func afterRelaunchOnlyCurrentRevisionCanPresent() async throws {
@@ -316,7 +330,9 @@ struct BackgroundSendNotificationsTests {
         await fixture.notifications.report(.notConfirmed)
         fixture.whileScheduling = nil
         let old = try #require(fixture.requests.first)
-        #expect(fixture.removedNotices == [old.identifier, old.identifier])
+        await fixture.settle()
+        // 恢复时排入的撤回在这次添加返回之后才执行，不需要添加返回后再撤一次。
+        #expect(fixture.removedNotices == [old.identifier])
         #expect(fixture.presentationOptions(for: old).isEmpty)
         await fixture.notifications.report(.notConfirmed)
         #expect(fixture.requests.count == 1)
@@ -357,10 +373,68 @@ struct BackgroundSendNotificationsTests {
         let old = try #require(fixture.requests.first)
         let current = try #require(fixture.requests.last)
         #expect(fixture.requests.count == 2)
-        #expect(fixture.removedNotices == [old.identifier, old.identifier])
-        #expect(fixture.noticeEvents == ["add", "remove", "remove", "add"])
+        #expect(fixture.removedNotices == [old.identifier])
+        #expect(fixture.center.events(for: old.identifier) == ["add", "remove-start", "remove", "add"])
         #expect(fixture.presentationOptions(for: old).isEmpty)
         #expect(fixture.presentationOptions(for: current) == [.banner, .list, .sound])
+    }
+
+    /// 通知服务很慢：关闭推送仍立即生效，旧通知立即作废，系统撤回在后台队列上排队执行，不占主线程。
+    @Test func turningPushOffWithAHungRemovalReturnsAtOnceAndStillRevokesOffTheMainThread() async throws {
+        let fixture = Fixture()
+        fixture.settings.backgroundNotificationMode = .all
+        await fixture.notifications.report(.success(sampleCount: 3, destination: .primary))
+        await fixture.notifications.report(.notConfirmed)
+        await fixture.notifications.report(.notConfirmed)
+        let success = try #require(fixture.requests.first)
+        let failure = try #require(fixture.requests.last)
+        await fixture.settle()
+        fixture.center.clearEvents()
+        fixture.center.holdRemovals()
+        defer { fixture.center.releaseRemovals() }
+
+        // 设置页关闭推送的同一路径：卡住的撤回若在主线程执行，这里要等到撤回返回才继续。
+        var draft = fixture.settings.makeSettingsDraft()
+        fixture.settings.setBackgroundPush(false, in: &draft)
+        #expect(!fixture.settings.backgroundPushEnabled)
+        #expect(fixture.presentationOptions(for: success).isEmpty, "版本号同步作废")
+        #expect(fixture.presentationOptions(for: failure).isEmpty)
+        await fixture.center.until("remove-start:\(success.identifier)")
+        await fixture.center.until("remove-start:\(failure.identifier)")
+        #expect(fixture.removedNotices.isEmpty, "撤回仍卡着，主线程已经返回")
+        #expect(!fixture.center.removalRanOnMainThread)
+
+        fixture.center.releaseRemovals()
+        await fixture.settle()
+        #expect(fixture.removedNotices.sorted() == [success.identifier, failure.identifier].sorted())
+        #expect(!fixture.center.removalRanOnMainThread)
+    }
+
+    /// 关掉再打开推送，撤回卡住期间产生的失败通知要等这次撤回返回之后才添加，不会被它删掉。
+    @Test func pushOffThenOnThenAFailureNoticeAddsOnlyAfterTheHungRemovalReturns() async throws {
+        let fixture = Fixture()
+        fixture.settings.backgroundNotificationMode = .failures
+        _ = fixture.notifications
+        fixture.center.holdRemovals()
+        defer { fixture.center.releaseRemovals() }
+        fixture.settings.backgroundPushEnabled = false
+        fixture.settings.backgroundPushEnabled = true
+        await fixture.center.until("remove-start:\(BackgroundSendNotifications.failureIdentifier)")
+
+        await fixture.notifications.report(.notConfirmed)
+        let report = Task { await fixture.notifications.report(.notConfirmed) }
+        await fixture.center.until("authorization")
+        for _ in 0..<10 { await Task.yield() }
+        #expect(fixture.requests.isEmpty, "撤回返回之前不添加同一 identifier 的通知")
+
+        fixture.center.releaseRemovals()
+        await report.value
+        let current = try #require(fixture.requests.first)
+        #expect(fixture.requests.count == 1)
+        #expect(fixture.center.events(for: BackgroundSendNotifications.failureIdentifier)
+                == ["remove-start", "remove", "add"])
+        #expect(fixture.presentationOptions(for: current) == [.banner, .list, .sound])
+        #expect(!fixture.settings.backgroundFailureNoticeIsEligible, "添加成功才记为已通知")
     }
 
     private enum Revocation: CaseIterable {
@@ -401,37 +475,41 @@ struct BackgroundSendNotificationsTests {
     private final class Fixture {
         let defaults: UserDefaults
         let settings: AppSettings
-        var authorization: BackgroundSendNotifications.Authorization = .allowed
-        var authorizationChecks = 0
-        var failScheduling = false
+        let center = FakeNotificationCenter()
+        var authorization: BackgroundSendNotifications.Authorization {
+            get { center.authorization }
+            set { center.authorization = newValue }
+        }
+        var authorizationChecks: Int { center.authorizationChecks }
+        var failScheduling: Bool {
+            get { center.failAdds }
+            set { center.failAdds = newValue }
+        }
         var beforeAuthorizationReturns: (() -> Void)?
         /// 非 nil 时权限查询挂在这个闸门上。
         var authorizationGate: BackgroundPushTests.Gate?
-        var requests: [UNNotificationRequest] = []
-        var removedNotices: [String] = []
-        var noticeEvents: [String] = []
+        var requests: [UNNotificationRequest] { center.scheduled }
+        var removedNotices: [String] { center.removed }
         var whileScheduling: (@MainActor () async -> Void)?
 
-        lazy var notifications = BackgroundSendNotifications(settings: settings, authorization: { [unowned self] in
-            authorizationChecks += 1
-            await authorizationGate?.wait()
-            beforeAuthorizationReturns?()
-            return authorization
-        }, schedule: { [unowned self] request in
-            if failScheduling { throw CocoaError(.fileWriteUnknown) }
-            requests.append(request)
-            noticeEvents.append("add")
-            await whileScheduling?()
-        }, removeNotice: { [unowned self] identifier in
-            removedNotices.append(identifier)
-            noticeEvents.append("remove")
-        })
+        lazy var notifications = BackgroundSendNotifications(settings: settings, center: center.center)
+
+        /// 等排入的系统撤回 / 添加都结束（撤回在后台队列上执行，不再随设置改动同步完成）。
+        func settle() async {
+            await notifications.noticeCallsFinished()
+        }
 
         init(defaults: UserDefaults? = nil) {
             self.defaults = defaults ?? UserDefaults(suiteName: "BackgroundSendNotificationsTests.\(UUID())")!
             settings = AppSettings(defaults: self.defaults)
             if !settings.hasEndpoint { settings.endpoint = "https://original.example.test/export" }
             settings.backgroundPushEnabled = true
+            center.authorization = .allowed
+            center.onAuthorization = { [weak self] in
+                await self?.authorizationGate?.wait()
+                self?.beforeAuthorizationReturns?()
+            }
+            center.onAdd = { [weak self] _ in await self?.whileScheduling?() }
         }
 
         func presentationOptions(for request: UNNotificationRequest) -> UNNotificationPresentationOptions {
