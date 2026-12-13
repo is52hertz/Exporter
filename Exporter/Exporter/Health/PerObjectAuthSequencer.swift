@@ -17,7 +17,7 @@ import os
 
 @MainActor
 final class PerObjectAuthSequencer {
-    struct Timing {
+    nonisolated struct Timing: Sendable {
         var poll: Duration = .milliseconds(100)
         /// 等待“可展示”的最多轮询次数（默认约 5 秒）。
         var settlePolls = 50
