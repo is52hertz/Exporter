@@ -10,108 +10,35 @@ import SwiftUI
 import UIKit
 
 struct SettingsView: View {
-    @Bindable var settings: AppSettings
-    @State private var draft: AppSettings.SettingsDraft
-    @State private var notificationAuthorization: BackgroundSendNotifications.Authorization?
-    @State private var notificationEnableTask: Task<Void, Never>?
-    @State private var lastNotificationEnableAttempt: UUID?
-    @State private var isEnablingNotifications = false
-    @State private var notificationEnableFailed = false
+    @State private var editor: SettingsEditor
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
 
     init(settings: AppSettings) {
-        self.settings = settings
-        draft = settings.makeSettingsDraft()
+        _editor = State(initialValue: SettingsEditor(settings: settings))
     }
 
-    /// 点「完成」后推送是否开启（含本次暂存的开启）。
-    private var pushEnabled: Bool { settings.backgroundPushEnabled(applying: draft) }
+    private var settings: AppSettings { editor.settings }
+    private var draft: AppSettings.SettingsDraft { editor.draft }
+    private var pushEnabled: Bool { editor.pushEnabled }
+    private var notificationAuthorization: BackgroundSendNotifications.Authorization? { editor.notificationAuthorization }
+    private var isEnablingNotifications: Bool { editor.isEnablingNotifications }
 
     private var backgroundPushBinding: Binding<Bool> {
-        Binding(get: { pushEnabled }, set: { enabled in
-            if !enabled {
-                cancelNotificationEnable()
-                notificationEnableFailed = false
-            }
-            settings.setBackgroundPush(enabled, in: &draft)
-        })
+        Binding(get: { editor.pushEnabled }, set: { editor.setBackgroundPush($0) })
     }
 
     private var backgroundNotificationsBinding: Binding<Bool> {
-        Binding(get: { isEnablingNotifications || draft.backgroundNotificationMode != .off }, set: { enabled in
-            if enabled {
-                enableBackgroundNotifications()
-            } else {
-                cancelNotificationEnable()
-                notificationEnableFailed = false
-                draft.backgroundNotificationMode = .off
-            }
-        })
+        Binding(get: { editor.notificationsOn }, set: { editor.setNotifications($0) })
     }
 
     private var successNotificationsBinding: Binding<Bool> {
-        Binding(get: { draft.backgroundNotificationMode == .all }, set: { enabled in
-            guard pushEnabled, notificationAuthorization == .allowed,
-                  draft.backgroundNotificationMode != .off else { return }
-            draft.backgroundNotificationMode = enabled ? .all : .failures
-        })
-    }
-
-    private func enableBackgroundNotifications() {
-        guard pushEnabled, notificationEnableTask == nil,
-              notificationAuthorization != .denied, draft.backgroundNotificationMode == .off else { return }
-        lastNotificationEnableAttempt = UUID()
-        notificationEnableFailed = false
-        isEnablingNotifications = true
-        notificationEnableTask = Task { @MainActor in
-            defer {
-                isEnablingNotifications = false
-                notificationEnableTask = nil
-            }
-
-            var authorization = await BackgroundSendNotifications.authorizationStatus()
-            var granted = authorization == .allowed
-            // A delayed lookup must not prompt after cancellation or after the app leaves the foreground.
-            if authorization == .notDetermined, !Task.isCancelled,
-               pushEnabled, UIApplication.shared.applicationState == .active {
-                granted = (try? await BackgroundSendNotifications.requestAuthorization()) == true
-                authorization = await BackgroundSendNotifications.authorizationStatus()
-            }
-            notificationAuthorization = authorization
-            guard !Task.isCancelled, pushEnabled,
-                  draft.backgroundNotificationMode == .off else { return }
-
-            if granted, authorization == .allowed {
-                draft.backgroundNotificationMode = .failures
-            } else {
-                notificationEnableFailed = authorization != .denied
-            }
-        }
-    }
-
-    private func cancelNotificationEnable() {
-        // Keep the task in its slot until it returns: cancellation cannot dismiss an iOS prompt.
-        notificationEnableTask?.cancel()
-        isEnablingNotifications = false
+        Binding(get: { editor.draft.backgroundNotificationMode == .all }, set: { editor.setSuccessNotifications($0) })
     }
 
     private var shouldRefreshNotificationAuthorization: Bool {
-        scenePhase == .active && pushEnabled && notificationEnableTask == nil
-    }
-
-    private func refreshNotificationAuthorization() async {
-        guard shouldRefreshNotificationAuthorization else { return }
-        let attempt = lastNotificationEnableAttempt
-        let authorization = await BackgroundSendNotifications.authorizationStatus()
-        // A lookup started before a toggle action must not overwrite that action's result.
-        guard !Task.isCancelled, pushEnabled,
-              lastNotificationEnableAttempt == attempt else { return }
-        notificationAuthorization = authorization
-        if authorization == .denied {
-            notificationEnableFailed = false
-        }
+        editor.shouldRefreshNotificationAuthorization(sceneActive: scenePhase == .active)
     }
 
     @ViewBuilder
@@ -119,7 +46,7 @@ struct SettingsView: View {
         let optedIn = draft.backgroundNotificationMode != .off
         Toggle("推送通知", isOn: backgroundNotificationsBinding)
             .disabled(!optedIn && !isEnablingNotifications
-                      && (notificationAuthorization == .denied || notificationEnableTask != nil))
+                      && (notificationAuthorization == .denied || editor.notificationEnableTask != nil))
             .accessibilityIdentifier("background-notifications")
         if optedIn {
             Toggle("成功时也通知", isOn: successNotificationsBinding)
@@ -140,7 +67,7 @@ struct SettingsView: View {
                 openURL(url)
             }
             .accessibilityIdentifier("background-notifications-open-settings")
-        } else if notificationEnableFailed {
+        } else if editor.notificationEnableFailed {
             Text("未能开启通知，请重试。")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -165,7 +92,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("主地址")
                             .font(.subheadline)
-                        TextField("主地址", text: $draft.connection.endpoint, prompt: Text("https://…"))
+                        TextField("主地址", text: $editor.draft.connection.endpoint, prompt: Text("https://…"))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
@@ -179,7 +106,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("备用地址（可选）")
                             .font(.subheadline)
-                        TextField("备用地址（可选）", text: $draft.connection.backupEndpoint, prompt: Text("https://… 或局域网 http://…"))
+                        TextField("备用地址（可选）", text: $editor.draft.connection.backupEndpoint, prompt: Text("https://… 或局域网 http://…"))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)
@@ -199,7 +126,7 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     }
-                    TextField("Authorization 头（可选）", text: $draft.connection.authorizationHeader)
+                    TextField("Authorization 头（可选）", text: $editor.draft.connection.authorizationHeader)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: {
@@ -232,10 +159,10 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Stepper(value: $draft.largeExportThresholdDays, in: AppSettings.largeExportThresholdRange) {
+                    Stepper(value: $editor.draft.largeExportThresholdDays, in: AppSettings.largeExportThresholdRange) {
                         Text("大导出确认阈值：\(draft.largeExportThresholdDays) 天")
                     }
-                    Toggle("样本包含 UUID", isOn: $draft.includeUUID)
+                    Toggle("样本包含 UUID", isOn: $editor.draft.includeUUID)
                 } header: {
                     Text("导出")
                 } footer: {
@@ -247,28 +174,23 @@ struct SettingsView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") {
-                        cancelNotificationEnable()
+                        editor.cancel()
                         dismiss()
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") {
-                        if settings.applySettingsDraft(draft) {
-                            cancelNotificationEnable()
-                            dismiss()
-                        }
+                        if editor.save() { dismiss() }
                     }
-                    .disabled(!draft.connection.isValid)
+                    // 等待通知权限时不能完成，否则会存下旧值并丢掉查询结果；取消与关闭推送不受影响。
+                    .disabled(!editor.canSave)
                 }
             }
         }
-        .task(id: shouldRefreshNotificationAuthorization) { await refreshNotificationAuthorization() }
-        .onChange(of: pushEnabled) { _, enabled in
-            if !enabled {
-                cancelNotificationEnable()
-                notificationEnableFailed = false
-            }
+        .task(id: shouldRefreshNotificationAuthorization) {
+            await editor.refreshNotificationAuthorization(sceneActive: scenePhase == .active)
         }
-        .onDisappear { cancelNotificationEnable() }
+        .onChange(of: pushEnabled) { _, enabled in editor.pushEnabledChanged(enabled) }
+        .onDisappear { editor.cancel() }
     }
 }
