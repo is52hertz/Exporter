@@ -185,3 +185,55 @@ struct ExportOrderTests {
     }
 }
 
+// MARK: - 18 · 摘要数据范围
+
+struct DataSpanTests {
+    private static let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+    private static func sample(_ type: String, from start: TimeInterval, to end: TimeInterval) -> HealthSample {
+        HealthSample(type: type, category: "x", value: 1, stringValue: nil, unit: nil,
+                     start: t0.addingTimeInterval(start), end: t0.addingTimeInterval(end),
+                     source: "s", uuid: UUID().uuidString)
+    }
+
+    @Test func emptyHasNoSpan() {
+        #expect(ExportModel.dataSpan(of: []) == nil)
+    }
+
+    /// 嵌套：后开始的样本先结束，结束时间取外层的。
+    @Test func nestedSampleKeepsOuterEnd() throws {
+        let samples = [Self.sample("sleepAnalysis", from: 0, to: 36_000),
+                       Self.sample("heartRate", from: 7_200, to: 7_260)].sorted(by: HealthSample.exportOrder)
+        let span = try #require(ExportModel.dataSpan(of: samples))
+        #expect(span.start == Self.t0)
+        #expect(span.end == Self.t0.addingTimeInterval(36_000))
+    }
+
+    /// 跨日：22:00 起的睡眠到次日 07:00，同晚 23:30 又有心率。摘要结束日期是次日，不是心率那天。
+    @Test func overnightSleepThenHeartRateEndsNextDay() async throws {
+        let utc = TimeZone(identifier: "UTC")!
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utc
+        let night = try #require(calendar.date(from: DateComponents(year: 2026, month: 3, day: 1, hour: 22)))
+        let sleep = HealthSample(type: "sleepAnalysis", category: "sleep", value: nil, stringValue: "asleepCore",
+                                 unit: nil, start: night, end: night.addingTimeInterval(9 * 3600),
+                                 source: "Watch", uuid: "S")
+        let heart = HealthSample(type: "heartRate", category: "heart", value: 58, stringValue: nil,
+                                 unit: "count/min", start: night.addingTimeInterval(5400),
+                                 end: night.addingTimeInterval(5400), source: "Watch", uuid: "H")
+        let samples = [heart, sleep].sorted(by: HealthSample.exportOrder)
+        #expect(samples.last?.uuid == "H", "最后开始的是心率")
+        let span = try #require(ExportModel.dataSpan(of: samples))
+        #expect(span.start == night)
+        #expect(span.end == sleep.end)
+        #expect(calendar.component(.day, from: span.end) == 2)
+
+        let artifact = try await ExportModel.produceArtifact(
+            samples: samples, device: .init(model: "iPhone", os: "iOS 26.5"),
+            range: .init(mode: .incremental, start: nil, end: nil), includeUUID: false, profile: nil,
+            replacing: nil, exportedAt: Date(timeIntervalSince1970: 1_800_000_000))
+        defer { try? FileManager.default.removeItem(at: artifact.fileURL) }
+        #expect(artifact.dataStart == night)
+        #expect(artifact.dataEnd == sleep.end)
+    }
+}
