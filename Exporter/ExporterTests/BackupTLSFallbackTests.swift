@@ -12,6 +12,9 @@ let primaryTLSFailureCodes: [URLError.Code] = [.secureConnectionFailed, .serverC
 let preservedFallbackCodes: [URLError.Code] = [.timedOut, .cannotConnectToHost, .cannotFindHost,
                                                .dnsLookupFailed, .notConnectedToInternet]
 
+/// 连接前失败的证据：唯一一笔全新的 networkLoad，没有任何连接或 HTTP 活动。
+let manualPreconnectEvidence = POSTAttemptSummary(metricsReports: [.init(transactions: [.init(fetchType: .networkLoad)])])
+
 /// 手动发送（预览里「发送到 API」，从文件上传）：真实 HTTPSender 路由，只替换传输层。
 @MainActor
 struct ManualBackupTLSTests {
@@ -88,8 +91,6 @@ struct ManualBackupTLSTests {
     }
 
     /// 记录每个请求的主机：主地址按给定错误失败（带「未建立连接」证据），其他主机返回 204。
-    static let preconnect = POSTAttemptSummary(metricsReports: [.init(transactions: [.init(fetchType: .networkLoad)])])
-
     actor Transport {
         let primaryFailure: URLError.Code
         let evidence: POSTAttemptSummary
@@ -132,7 +133,7 @@ struct ManualBackupTLSTests {
         let transport: Transport
 
         init(primaryFailure: URLError.Code, backup: String,
-             evidence: POSTAttemptSummary = ManualBackupTLSTests.preconnect) throws {
+             evidence: POSTAttemptSummary = manualPreconnectEvidence) throws {
             let suite = "ManualBackupTLSTests-\(UUID())"
             let defaults = try #require(UserDefaults(suiteName: suite))
             let fileURL = try ExportFileStore.makeTestExportFile(tag: "ManualBackupTLSTests")
