@@ -1,6 +1,7 @@
 import Foundation
 import HealthKit
 import Testing
+import UserNotifications
 @testable import Exporter
 
 /// 手动推进的单调时钟：不随真实时间走，测试显式 advance。
@@ -370,6 +371,181 @@ struct BackgroundPushTests {
             fixture.expectProgress(advanced: false, receipt: nil)
             #expect(fixture.notices.isEmpty)
         }
+    }
+
+    /// 关闭再打开推送时排入的撤回卡住：之后这一轮的失败通知排在它后面，期限到就收尾、只完成一次；
+    /// 撤回很久之后才返回，迟到的这次通知不添加，也不把失败记为已通知。
+    @Test func hungNoticeRemovalNeverHoldsTheRoundAndItsLateTurnChangesNothing() async throws {
+        let fixture = try Fixture()
+        let center = FakeNotificationCenter()
+        center.authorization = .allowed
+        let failure = BackgroundSendNotifications.failureIdentifier
+        fixture.settings.backgroundPushEnabled = true
+        fixture.settings.backgroundNotificationMode = .failures
+        let notifications = BackgroundSendNotifications(settings: fixture.settings, center: center.center)
+        fixture.notifications = notifications
+        fixture.sendError = SenderError.unconfirmedDelivery
+        center.holdRemovals()
+        defer { center.releaseRemovals() }
+        fixture.settings.backgroundPushEnabled = false
+        fixture.settings.backgroundPushEnabled = true
+        await center.until("remove-start:\(failure)")
+
+        await fixture.notify()?.value
+        #expect(fixture.events.filter { $0 == "complete" }.count == 1)
+        let worker = fixture.notify()
+        await center.until("authorization")
+        #expect(fixture.events.filter { $0 == "complete" }.count == 1, "通知排在卡住的撤回后面，本轮还没收尾")
+
+        fixture.deadlineControl.expire(through: .now.advanced(by: .seconds(3600)))
+        await worker?.value
+        #expect(fixture.events.filter { $0 == "complete" }.count == 2, "期限到就收尾，不等通知")
+        #expect(center.removed.isEmpty, "撤回仍卡着")
+        #expect(center.scheduled.isEmpty)
+
+        center.releaseRemovals()
+        await fixture.untilEvent("report", count: 2)
+        await notifications.noticeCallsFinished()
+        #expect(center.scheduled.isEmpty, "本轮已结束，迟到的通知不添加")
+        #expect(center.events(for: failure) == ["remove-start", "remove"])
+        #expect(fixture.settings.backgroundFailureNoticeIsEligible, "没有记为已通知")
+        #expect(fixture.events.filter { $0 == "complete" }.count == 2)
+    }
+
+    /// 系统添加卡到期限之后：本轮按期限收尾一次；添加迟到返回时按已有路径撤回，不把失败记为已通知。
+    @Test func lateNoticeAddAfterTheDeadlineIsRevokedAndNotMarked() async throws {
+        let fixture = try Fixture()
+        let center = FakeNotificationCenter()
+        center.authorization = .allowed
+        let gate = Gate()
+        let failure = BackgroundSendNotifications.failureIdentifier
+        fixture.settings.backgroundPushEnabled = true
+        fixture.settings.backgroundNotificationMode = .failures
+        let notifications = BackgroundSendNotifications(settings: fixture.settings, center: center.center)
+        fixture.notifications = notifications
+        fixture.sendError = SenderError.unconfirmedDelivery
+        center.onAdd = { _ in await gate.wait() }
+        defer { gate.open() }
+
+        await fixture.notify()?.value
+        let worker = fixture.notify()
+        await center.until("add:\(failure)")
+        let added = try #require(center.scheduled.first)
+        fixture.deadlineControl.expire(through: .now.advanced(by: .seconds(3600)))
+        await worker?.value
+        #expect(fixture.events.filter { $0 == "complete" }.count == 2, "期限到就收尾，不等系统添加")
+
+        gate.open()
+        await fixture.untilEvent("report", count: 2)
+        await notifications.noticeCallsFinished()
+        #expect(fixture.events.filter { $0 == "complete" }.count == 2)
+        #expect(center.events(for: failure) == ["add", "remove-start", "remove"], "迟到的通知随后撤回")
+        #expect(BackgroundSendNotifications.presentationOptions(
+            for: added.identifier, revision: BackgroundSendNotifications.revision(in: added),
+            settings: fixture.settings).isEmpty)
+        #expect(fixture.settings.backgroundFailureNoticeIsEligible, "没有记为已通知")
+    }
+
+    /// 失败通知用的夹具：真实的 BackgroundSendNotifications 配假通知中心，发送一直未确认。
+    private func failureNoticeFixture() throws -> (Fixture, FakeNotificationCenter, BackgroundSendNotifications) {
+        let fixture = try Fixture()
+        let center = FakeNotificationCenter()
+        center.authorization = .allowed
+        fixture.settings.backgroundPushEnabled = true
+        fixture.settings.backgroundNotificationMode = .failures
+        let notifications = BackgroundSendNotifications(settings: fixture.settings, center: center.center,
+                                                        beforeStartingAdd: center.beforeStartingAdd)
+        fixture.notifications = notifications
+        fixture.sendError = SenderError.unconfirmedDelivery
+        return (fixture, center, notifications)
+    }
+
+    private func presentation(_ request: UNNotificationRequest, in settings: AppSettings) -> UNNotificationPresentationOptions {
+        BackgroundSendNotifications.presentationOptions(for: request.identifier,
+                                                        revision: BackgroundSendNotifications.revision(in: request),
+                                                        settings: settings)
+    }
+
+    /// 添加已排到后台队列、还没交给系统时，时钟过了本轮期限（计时器还没跑）：认领启动许可失败，
+    /// 系统一次也没收到添加；本轮只收尾一次，失败没有记为已通知。
+    @Test func roundExpiringBeforeTheQueuedAddStartsSendsNothingToTheSystem() async throws {
+        let (fixture, center, notifications) = try failureNoticeFixture()
+        let failure = BackgroundSendNotifications.failureIdentifier
+        await fixture.notify()?.value
+        center.holdAddStarts()
+        defer { center.releaseAddStarts() }
+        let worker = fixture.notify()
+        await center.until("add-start:\(failure)")
+
+        fixture.clock.advance(by: BackgroundPush.roundDeadline + .seconds(1))
+        center.releaseAddStarts()
+        await worker?.value
+        await notifications.noticeCallsFinished()
+        #expect(center.scheduled.isEmpty, "许可失效后不调用系统添加")
+        #expect(center.events(for: failure).isEmpty)
+        #expect(fixture.events.filter { $0 == "complete" }.count == 2)
+        #expect(fixture.settings.backgroundFailureNoticeIsEligible, "没有记为已通知")
+    }
+
+    /// 添加已排到后台队列、还没交给系统时，关掉再打开推送：这次撤销让许可失效，系统收不到这次添加，
+    /// 撤回照常执行；本轮只收尾一次。
+    @Test func pushOffAndOnBeforeTheQueuedAddStartsSendsNothingToTheSystem() async throws {
+        let (fixture, center, notifications) = try failureNoticeFixture()
+        let failure = BackgroundSendNotifications.failureIdentifier
+        await fixture.notify()?.value
+        center.holdAddStarts()
+        defer { center.releaseAddStarts() }
+        let worker = fixture.notify()
+        await center.until("add-start:\(failure)")
+
+        fixture.settings.backgroundPushEnabled = false
+        fixture.settings.backgroundPushEnabled = true
+        center.releaseAddStarts()
+        await worker?.value
+        await notifications.noticeCallsFinished()
+        #expect(center.scheduled.isEmpty, "许可失效后不调用系统添加")
+        #expect(!center.events(for: failure).contains("add"))
+        #expect(center.events(for: failure).last == "remove", "关推送的撤回照常执行")
+        #expect(fixture.events.filter { $0 == "complete" }.count == 2)
+    }
+
+    /// 旧轮 A 的失败通知已交给系统、回调迟到到期限之后；新轮 B 在同样设置下仍有效、排在 A 后面。
+    /// A 迟到返回时只作废并撤回自己那一条，不算撤销：顺序为 add A → remove A 返回 → add B，
+    /// A 不能展示，B 能展示，只有 B 记为已通知。
+    @Test func staleRoundsLateAddIsRemovedBeforeTheNewerValidNotice() async throws {
+        let (fixture, center, notifications) = try failureNoticeFixture()
+        let failure = BackgroundSendNotifications.failureIdentifier
+        let gate = Gate()
+        // 只有第一条添加（A）卡住。
+        center.onAdd = { _ in if center.scheduled.count == 1 { await gate.wait() } }
+        defer { gate.open() }
+        await fixture.notify()?.value
+
+        let workerA = fixture.notify()
+        await center.until("add:\(failure)")
+        let deadlineA = try #require(fixture.deadlineControl.requested.last)
+        fixture.deadlineControl.expire(through: deadlineA)
+        await workerA?.value
+        #expect(fixture.events.filter { $0 == "complete" }.count == 2, "A 按期限收尾")
+        #expect(fixture.settings.backgroundFailureNoticeIsEligible)
+
+        fixture.clock.advance(by: .seconds(30))
+        let workerB = fixture.notify()
+        await center.until("authorization", count: 2)
+        #expect(center.scheduled.count == 1, "B 排在 A 后面")
+
+        gate.open()
+        await workerB?.value
+        await fixture.untilEvent("report", count: 3)
+        await notifications.noticeCallsFinished()
+        #expect(center.events(for: failure) == ["add", "remove-start", "remove", "add"])
+        let a = try #require(center.scheduled.first)
+        let b = try #require(center.scheduled.last)
+        #expect(center.scheduled.count == 2)
+        #expect(presentation(a, in: fixture.settings).isEmpty, "A 不能展示")
+        #expect(presentation(b, in: fixture.settings) == [.banner, .list, .sound], "B 能展示")
+        #expect(!fixture.settings.backgroundFailureNoticeIsEligible, "B 记为已通知")
+        #expect(fixture.events.filter { $0 == "complete" }.count == 3)
     }
 
     @Test func roundDeadlineStartsAtTheEarliestWakeAndCoversTheWholeRound() async throws {
@@ -898,12 +1074,14 @@ struct BackgroundPushTests {
         private let eventWatch = Waiters()
 
         /// 等到 events 里出现 name（卡住的工作在期限后返回的标记），之后才能结束测试、释放夹具。
-        func untilEvent(_ name: String) async {
-            while !events.contains(name) {
+        func untilEvent(_ name: String, count: Int = 1) async {
+            while events.filter({ $0 == name }).count < count {
                 await eventWatch.until(events.count + 1, current: events.count)
             }
         }
         var notices: [BackgroundPush.ResultNotice] = []
+        /// 设置后 report 走真实的通知逻辑（配假通知中心）。
+        var notifications: BackgroundSendNotifications?
         var hasSamples = true
         var fetchError: (any Error)?
         var sendError: (any Error)?
@@ -1114,12 +1292,13 @@ struct BackgroundPushTests {
                 settings.backgroundReadStatus.recordRead(unreadable, at: date)
                 reads.append(unreadable)
             },
-            report: { [unowned self] notice, isLive in
+            report: { [unowned self] notice, isLive, permit in
                 if let reportOverride { return await reportOverride(notice, isLive) }
                 if hang == .notification {
                     await gate.wait()
                     events.append("late-report")
                 }
+                await notifications?.report(notice, isLive: isLive, startPermit: permit)
                 notices.append(notice)
                 events.append("report")
             },

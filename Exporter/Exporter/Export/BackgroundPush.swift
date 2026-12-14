@@ -41,7 +41,8 @@ final class BackgroundPush {
     /// 读取结果单独记录（nil = 读取成功），不产生发送记录。
     private let recordRead: (BackgroundReadStatus.Unreadable?, Date) -> Void
     /// 第二个参数：本轮是否仍有效（含时钟），供通知在异步等待之后、安排之前重新核对。
-    private let report: (ResultNotice, @escaping @MainActor () -> Bool) async -> Void
+    /// 第三个参数是本轮的线程安全启动许可，通知在后台队列交给系统前也要认领它。
+    private let report: (ResultNotice, @escaping @MainActor () -> Bool, POSTStartAuthorization) async -> Void
     private let encode: ([HealthSample], Bool) async -> Data
     private let batchingDelay: Duration
     private let deadline: Duration
@@ -63,7 +64,7 @@ final class BackgroundPush {
          commit: @escaping (HealthKitManager.FetchOutcome, SendReceipt) -> Void,
          recordAttempt: @escaping (SendAttempt) -> Void = { _ in },
          recordRead: @escaping (BackgroundReadStatus.Unreadable?, Date) -> Void = { _, _ in },
-         report: @escaping (ResultNotice, @escaping @MainActor () -> Bool) async -> Void = { _, _ in },
+         report: @escaping (ResultNotice, @escaping @MainActor () -> Bool, POSTStartAuthorization) async -> Void = { _, _, _ in },
          encode: (([HealthSample], Bool) async -> Data)? = nil,
          device: ExportDocument.DeviceInfo,
          batchingDelay: Duration = .seconds(2),
@@ -317,7 +318,7 @@ final class BackgroundPush {
             excluded.formUnion(outcome.skippedMetrics)
         }
         guard let notice, isCurrent(config, round) else { return }
-        await report(notice, { [weak self] in self?.isCurrent(config, round) ?? false })
+        await report(notice, { [weak self] in self?.isCurrent(config, round) ?? false }, round.startAuthorization)
     }
 
     /// 读不出的范围：除读不出的项以外再没有读成功的指标就是「全部」，否则是其中几项。

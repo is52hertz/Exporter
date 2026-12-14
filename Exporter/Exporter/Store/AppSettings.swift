@@ -8,6 +8,7 @@
 //
 
 import Foundation
+import os
 
 @MainActor
 @Observable
@@ -457,6 +458,28 @@ final class AppSettings {
     @ObservationIgnored private var backgroundFailures: Int
     @ObservationIgnored var onBackgroundNoticeRevoked: (@MainActor (BackgroundNoticeKind) -> Void)?
 
+    /// 某类通知被撤销（用户改设置、推送关闭、恢复成功等）的次数，线程安全，只在本进程内有意义。
+    /// 通知的后台队列在交给系统之前核对它；retireBackgroundNotice 不计入。
+    nonisolated final class NoticeRevocations: Sendable {
+        private let count = OSAllocatedUnfairLock(initialState: 0)
+
+        var current: Int { count.withLock { $0 } }
+
+        fileprivate func increment() {
+            count.withLock { $0 += 1 }
+        }
+    }
+
+    private let successRevocations = NoticeRevocations()
+    private let failureRevocations = NoticeRevocations()
+
+    func noticeRevocations(for kind: BackgroundNoticeKind) -> NoticeRevocations {
+        switch kind {
+        case .success: successRevocations
+        case .failure: failureRevocations
+        }
+    }
+
     func backgroundNoticeRevision(for kind: BackgroundNoticeKind) -> String? {
         guard backgroundPushEnabled, backgroundNotificationMode != .off,
               kind != .success || backgroundNotificationMode == .all else { return nil }
@@ -479,10 +502,20 @@ final class AppSettings {
     }
 
     func revokeBackgroundNotices(_ kinds: [BackgroundNoticeKind]) {
-        for kind in kinds { backgroundNoticeRevisions[kind.rawValue] = UUID().uuidString }
+        for kind in kinds {
+            backgroundNoticeRevisions[kind.rawValue] = UUID().uuidString
+            noticeRevocations(for: kind).increment()
+        }
         defaults.set(backgroundNoticeRevisions, forKey: Keys.backgroundNoticeRevisions)
         // Invalidate all relevant generations before issuing best-effort OS removal.
         for kind in kinds { onBackgroundNoticeRevoked?(kind) }
+    }
+
+    /// 只作废这一类通知当前的展示版本，不算撤销：用于旧推送轮超时后才加进系统的那一条。
+    /// 之后仍有效的新结果换用新版本照常通知；系统撤回由调用方在同一通道里、新添加之前完成。
+    func retireBackgroundNotice(_ kind: BackgroundNoticeKind) {
+        backgroundNoticeRevisions[kind.rawValue] = UUID().uuidString
+        defaults.set(backgroundNoticeRevisions, forKey: Keys.backgroundNoticeRevisions)
     }
 
     private func resetBackgroundNotificationStreak() {
