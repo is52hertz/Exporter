@@ -692,7 +692,7 @@ struct LargeExportProgressTests {
         h.fake.setReply { _ in .failure(HKError(.errorAuthorizationNotDetermined)) }
         h.model.startExport()
         try await h.finished()
-        #expect(h.model.errorMessage == "所选指标都无法读取（可能未授权），没有生成文件，也没有更新导出进度。")
+        #expect(h.model.errorMessage == "所选指标都未能读取，没有生成文件，也没有更新导出进度。")
         #expect(h.model.statusMessage == nil, "不能还显示上一次的成功")
         #expect(!h.model.showPreview)
         #expect(h.model.exportFileURL == firstFile)
@@ -711,7 +711,7 @@ struct LargeExportProgressTests {
         h.model.startExport()
         #expect(h.model.confirm == nil)
         try await h.finished()
-        #expect(h.model.errorMessage == "所选指标都无法读取（可能未授权），没有生成文件。")
+        #expect(h.model.errorMessage == "所选指标都未能读取，没有生成文件。")
         #expect(!h.model.showPreview)
         #expect(h.model.exportFileURL == nil)
     }
@@ -728,7 +728,7 @@ struct LargeExportProgressTests {
         try await waitUntil { h.model.confirm?.estimatedCount != nil }
         h.model.confirmRecentOnly()
         try await h.finished()
-        #expect(h.model.errorMessage == "所选指标都无法读取（可能未授权），没有生成文件。")
+        #expect(h.model.errorMessage == "所选指标都未能读取，没有生成文件。")
         #expect(!h.model.showPreview)
         #expect(h.model.exportFileURL == nil)
     }

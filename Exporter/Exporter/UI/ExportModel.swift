@@ -32,6 +32,8 @@ final class ExportModel {
     var previewTruncated = false
     var sampleCount = 0
     var metricCounts: [MetricCount] = []
+    /// 本次所选、但没能读取的指标（按注册顺序）。预览里标「未能读取」，不猜是不是权限问题。
+    var unreadMetrics: [HealthMetric] = []
     var dataStart: Date?
     var dataEnd: Date?
 
@@ -92,10 +94,31 @@ final class ExportModel {
     /// 请求前的多面板流程说明（健康数据 + 用药 + 验光处方共三个系统面板依次弹出）。
     var showAuthFlowNotice = false
 
-    // 各指标最近样本时间（保守探测：有=已授权且有数据；无=未授权或无数据）。
-    // 懒探测：展开某分类时才查询该组，结果缓存；probedCategories 记录已探测的分类。
-    var probeDates: [HealthMetric: Date] = [:]
-    var probedCategories: Set<HealthCategory> = []
+    // 各指标最近样本（保守探测：有=已授权且有数据；空=未授权或无数据；失败=未能读取）。
+    // 懒探测：展开某分类时才查询该组，结果缓存；probeStates 区分「查询中」与「已结束」，
+    // 查询没返回时不显示「无数据」。
+    private(set) var probeResults: [HealthMetric: HealthKitManager.LatestProbe] = [:]
+    private(set) var probeStates: [HealthCategory: ProbeState] = [:]
+    /// 每个分类当前这一轮探测的标识：只有仍是当前一轮的结果才写回，迟到的旧结果丢弃。
+    private var probeGenerations: [HealthCategory: UUID] = [:]
+    /// 进入过后台（如去系统设置改权限）；回到前台时刷新可见分类。
+    private var needsForegroundRefresh = false
+    private var authorizationRefreshID: UUID?
+
+    enum ProbeState: Equatable {
+        case loading
+        case finished
+    }
+
+    /// 首页指标副标题对应的状态。
+    enum ProbeDisplay: Equatable {
+        case loading
+        case latest(Date)
+        /// 无数据或未授权（HealthKit 不区分二者）。
+        case empty
+        /// 这次没能读取（不猜权限）。
+        case failed
+    }
 
     // 大导出确认弹层（非 nil 即显示）
     var confirm: LargeExportConfirm?
@@ -152,10 +175,15 @@ final class ExportModel {
     func refreshAuthorizationState() async {
         // 部分类型不出现在授权面板（地区/设备功能限制），系统状态会永远停在 shouldRequest；
         // 已成功请求过一次即视为已决（再请求面板也不会出现这些类型）。
+        let id = UUID()
+        authorizationRefreshID = id
         if settings.hasRequestedAuthorization {
             authorizationDetermined = true
         } else {
-            authorizationDetermined = await health.isAuthorizationDetermined(for: HealthMetric.registered)
+            let determined = await health.isAuthorizationDetermined(for: HealthMetric.registered)
+            // 迟到的旧查询不覆盖之后开始的那次。
+            guard authorizationRefreshID == id else { return }
+            authorizationDetermined = determined
         }
     }
 
@@ -244,29 +272,71 @@ final class ExportModel {
 
     // MARK: 探测（懒加载：按分类）
 
-    /// 探测一个分类下所有指标的最近样本时间；已探测过的分类直接命中缓存。
-    func probeCategory(_ category: HealthCategory) async {
-        guard !probedCategories.contains(category) else { return }
-        probedCategories.insert(category)
+    /// 某个指标在首页应显示的探测状态。所属分类还没查完（或正在刷新）时是 loading。
+    func probeDisplay(for metric: HealthMetric) -> ProbeDisplay {
+        guard probeStates[metric.category] == .finished else { return .loading }
+        switch probeResults[metric] {
+        case .latest(let date)?: return .latest(date)
+        case .failed?: return .failed
+        case .empty?, nil: return .empty
+        }
+    }
+
+    /// 探测一个分类下所有指标的最近样本；已探测过（或正在探测）的分类直接返回，force 时重新探测。
+    /// 新一轮开始时上一轮的结果作废：迟到的旧结果不会覆盖新结果。
+    func probeCategory(_ category: HealthCategory, force: Bool = false) async {
+        guard force || probeStates[category] == nil else { return }
+        let generation = UUID()
+        probeGenerations[category] = generation
+        probeStates[category] = .loading
         let metrics = HealthMetric.registered.filter { $0.category == category }
-        let results = await withTaskGroup(of: (HealthMetric, Date?).self) { group -> [(HealthMetric, Date?)] in
+        // 刷新期间不展示上一轮的结果（可能已经过时，如刚在设置里撤销了权限）。
+        for metric in metrics { probeResults[metric] = nil }
+        let health = self.health
+        let results = await withTaskGroup(of: (HealthMetric, HealthKitManager.LatestProbe).self) { group -> [(HealthMetric, HealthKitManager.LatestProbe)] in
             for metric in metrics {
-                group.addTask { (metric, await self.health.probeLatest(metric)) }
+                group.addTask { (metric, await health.probeLatest(metric)) }
             }
-            var acc: [(HealthMetric, Date?)] = []
+            var acc: [(HealthMetric, HealthKitManager.LatestProbe)] = []
             for await pair in group { acc.append(pair) }
             return acc
         }
-        for (metric, date) in results where date != nil { probeDates[metric] = date }
+        guard probeGenerations[category] == generation else { return }
+        for (metric, result) in results { probeResults[metric] = result }
+        probeStates[category] = .finished
     }
 
-    /// 授权状态变化后重新探测已展开过的分类（清缓存重查）。
+    /// 授权状态变化后重新探测已展开过的分类。
     func reprobeKnownCategories() async {
-        let known = probedCategories
-        probedCategories = []
-        probeDates = [:]
-        for category in known {
-            await probeCategory(category)
+        await reprobe(Set(probeStates.keys))
+    }
+
+    /// 进入后台：回到前台时需要重新确认授权和探测结果（用户可能在系统设置里改了权限）。
+    func noteEnteredBackground() {
+        needsForegroundRefresh = true
+    }
+
+    /// 从后台回到前台：刷新授权状态，重新探测当前展开的分类；其他已探测的分类作废，再展开时重查。
+    /// 没有进过后台（如只是下拉控制中心）时不刷新。
+    func returnedToForeground(visible: Set<HealthCategory>) async {
+        guard needsForegroundRefresh else { return }
+        needsForegroundRefresh = false
+        for category in Array(probeStates.keys) where !visible.contains(category) {
+            probeStates[category] = nil
+            probeGenerations[category] = nil
+            for metric in HealthMetric.registered where metric.category == category {
+                probeResults[metric] = nil
+            }
+        }
+        await refreshAuthorizationState()
+        await reprobe(visible)
+    }
+
+    private func reprobe(_ categories: Set<HealthCategory>) async {
+        await withTaskGroup(of: Void.self) { group in
+            for category in categories {
+                group.addTask { await self.probeCategory(category, force: true) }
+            }
         }
     }
 
@@ -666,8 +736,8 @@ final class ExportModel {
         if allSkipped || (isFullIncremental && outcome.pendingAnchors.isEmpty) {
             statusMessage = nil
             errorMessage = isFullIncremental
-                ? "所选指标都无法读取（可能未授权），没有生成文件，也没有更新导出进度。"
-                : "所选指标都无法读取（可能未授权），没有生成文件。"
+                ? "所选指标都未能读取，没有生成文件，也没有更新导出进度。"
+                : "所选指标都未能读取，没有生成文件。"
             return
         }
         do {
@@ -703,13 +773,16 @@ final class ExportModel {
             previewTruncated = artifact.truncated
             sampleCount = artifact.sampleCount
             metricCounts = artifact.metricCounts
+            let unread = Set(outcome.skippedMetrics)
+            unreadMetrics = HealthMetric.registered.filter(unread.contains)
             dataStart = artifact.dataStart
             dataEnd = artifact.dataEnd
             var message = "读取到 \(artifact.sampleCount) 条样本。"
-            if !outcome.skippedMetrics.isEmpty {
-                let names = outcome.skippedMetrics.prefix(3).map(\.displayName).joined(separator: "、")
-                let suffix = outcome.skippedMetrics.count > 3 ? " 等" : ""
-                message += "跳过 \(outcome.skippedMetrics.count) 项未授权指标（\(names)\(suffix)）。"
+            if !unreadMetrics.isEmpty {
+                // 跳过的可能是未授权，也可能是这次查询出错（逐对象类型的任何错误都会跳过）：只说没能读取。
+                let names = unreadMetrics.prefix(3).map(\.displayName).joined(separator: "、")
+                let suffix = unreadMetrics.count > 3 ? " 等" : ""
+                message += "\(unreadMetrics.count) 项指标未能读取（\(names)\(suffix)）。"
             }
             statusMessage = message
             showPreview = true
@@ -1017,6 +1090,7 @@ final class ExportModel {
         sampleCount = kept.sampleCount
         // 逐项明细和日期不进偏好设置，重新打开时摘要只有文件大小。
         metricCounts = []
+        unreadMetrics = []
         dataStart = nil
         dataEnd = nil
         errorMessage = nil

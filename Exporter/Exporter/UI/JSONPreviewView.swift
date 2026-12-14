@@ -243,6 +243,10 @@ struct JSONPreviewView: View {
                 ForEach(model.metricCounts) { item in
                     LabeledContent(item.displayName, value: "\(item.count) 条")
                 }
+                // 没能读取的指标单独标出，不当成 0 条，也不猜是不是未授权。
+                ForEach(model.unreadMetrics) { metric in
+                    LabeledContent(metric.displayName, value: "未能读取")
+                }
             }
             .font(.subheadline)
         } label: {
