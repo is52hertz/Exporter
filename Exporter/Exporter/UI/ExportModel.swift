@@ -781,7 +781,7 @@ final class ExportModel {
             if !unreadMetrics.isEmpty {
                 // 跳过的可能是未授权，也可能是这次查询出错（逐对象类型的任何错误都会跳过）：只说没能读取。
                 let names = unreadMetrics.prefix(3).map(\.displayName).joined(separator: "、")
-                let suffix = unreadMetrics.count > 3 ? " 等" : ""
+                let suffix = unreadMetrics.count > 3 ? "等" : ""
                 message += "\(unreadMetrics.count) 项指标未能读取（\(names)\(suffix)）。"
             }
             statusMessage = message
