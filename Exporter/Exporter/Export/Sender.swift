@@ -338,7 +338,8 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
             let code = (error as? URLError)?.code
             if evidence.provesNeverConnected {
                 if Task.isCancelled || error is CancellationError || code == .cancelled { throw CancellationError() }
-                if Self.isConnectError(error) { throw error }
+                // 证书 / TLS 失败照原样报给用户（与未配置备用地址时相同），但不是改发备用地址的理由。
+                if Self.isConnectError(error) || Self.isTLSError(error) { throw error }
             }
             // ATS is a local platform policy denial, not a connection failure or a retry reason.
             if code == .appTransportSecurityRequiresSecureConnection && !evidence.observedHTTP { throw error }
@@ -346,11 +347,22 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
         }
     }
 
+    /// 可以改发备用地址的错误：主地址在接受任何请求字节之前就不可达（还须有「未建立连接」的传输证据）。
+    /// 证书 / TLS 失败不在其中：主地址可达但身份未通过验证，改发备用会绕过这次验证失败。
     private static func isConnectError(_ error: Error) -> Bool {
         switch (error as? URLError)?.code {
-        case .timedOut, .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .notConnectedToInternet,
-             .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
-             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid:
+        case .timedOut, .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .notConnectedToInternet:
+            return true
+        default: return false
+        }
+    }
+
+    /// 主地址的 TLS 握手或证书失败：报给用户，不改发备用地址。
+    private static func isTLSError(_ error: Error) -> Bool {
+        switch (error as? URLError)?.code {
+        case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
+             .clientCertificateRejected, .clientCertificateRequired:
             return true
         default: return false
         }

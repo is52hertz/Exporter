@@ -261,6 +261,42 @@ struct BackgroundPushTests {
         fixture.expectProgress(advanced: false, receipt: nil)
     }
 
+    /// 后台推送：主地址证书 / TLS 失败（有「未建立连接」证据）时不改发已保存的备用地址，
+    /// 按既有失败路径记录（首页发送记录、进度不前移、未确认通知计数）。
+    @Test(arguments: primaryTLSFailureCodes)
+    func certificateFailureOnPrimaryNeverReachesBackup(_ code: URLError.Code) async throws {
+        let fixture = try Fixture()
+        fixture.useSavedSettings()
+        let evidence = POSTAttemptSummary(metricsReports: [.init(transactions: [.init(fetchType: .networkLoad)])])
+        fixture.primaryPOSTOutcome = .failure(URLError(code), evidence)
+        let startedAt = Date()
+
+        await fixture.notify()?.value
+
+        #expect(fixture.postHosts == ["example.test"], "备用主机不能收到任何请求")
+        #expect(fixture.events == ["fetch", "attempt", "report", "complete"])
+        #expect(fixture.notices == [.notConfirmed])
+        fixture.expectProgress(advanced: false, receipt: nil)
+        let attempt = try #require(try fixture.restartSettings().lastSendAttempt)
+        #expect(attempt.origin == .background)
+        #expect(attempt.outcome == .failure(httpStatus: nil))
+        #expect(startedAt <= attempt.date && attempt.date <= Date())
+    }
+
+    @Test(arguments: preservedFallbackCodes)
+    func unreachablePrimaryStillFallsBackToBackup(_ code: URLError.Code) async throws {
+        let fixture = try Fixture()
+        fixture.useSavedSettings()
+        let evidence = POSTAttemptSummary(metricsReports: [.init(transactions: [.init(fetchType: .networkLoad)])])
+        fixture.primaryPOSTOutcome = .failure(URLError(code), evidence)
+
+        await fixture.notify()?.value
+
+        #expect(fixture.postHosts == ["example.test", "saved.example.test"])
+        #expect(fixture.notices == [.success(sampleCount: 1, destination: .backup)])
+        fixture.expectProgress(advanced: true, receipt: .init(destination: .backup, host: "saved.example.test"))
+    }
+
     // MARK: 分页、整轮期限、读取状态
 
     @Test func secondPageFailureResumesFromSecondPageWithoutResendingFirst() async throws {

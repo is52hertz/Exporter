@@ -121,6 +121,8 @@ deduplicated into an index table.
   top-level `sources` array. Time is `start` (ISO-8601) + integer `durationSec`.
 - Special types carry extra columns — e.g. a `workout` adds `kcal`/`distanceKm`, an `ecg` adds
   `avgBPM`/`samplingHz`. Output ordering is deterministic and pinned by unit tests.
+- By default every row ends with the sample's HealthKit `uuid` (last column, after any extra columns),
+  so receivers can deduplicate on it. Turn off "Include UUID" in Settings to omit the column.
 
 ---
 
@@ -167,8 +169,10 @@ IP addresses and `.local` names. On HTTP, health data and the Authorization head
 use it only on a network you trust. For `.local` names, Exporter relies on the device's normal name
 resolution and routing; the name itself does not authenticate the receiver. Try a manual send on
 your local network first and allow local network access if iOS asks. The app only switches to the
-backup if it can confirm no request reached the primary; it never follows redirects or switches
-after an HTTP response. If the result is unconfirmed, check the receiver before resending. No
+backup if the primary could not be reached at all (connection failure, timeout before connecting,
+host not found) and it can confirm no request reached the primary. A TLS or certificate failure
+on the primary is reported as an error and never sent to the backup. It never follows redirects or
+switches after an HTTP response. If the result is unconfirmed, check the receiver before resending. No
 private APIs or arbitrary code execution.
 
 ---

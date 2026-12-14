@@ -558,7 +558,10 @@ final class AppSettings {
         didSet { defaults.set(largeExportThresholdDays, forKey: Keys.thresholdDays) }
     }
 
-    /// 导出 JSON 是否包含每条样本的 HealthKit UUID（用于接收端精确去重；会显著增大文件，默认关）。
+    /// 导出 JSON 是否包含每条样本的 HealthKit UUID（用于接收端精确去重；会增大文件）。
+    /// 默认开：没有存储值（新安装、从未保存过此项）时为开；已显式存过的值（含关）原样保留。
+    nonisolated static let includeUUIDDefault = true
+
     var includeUUID: Bool {
         didSet {
             if includeUUID != oldValue { resetBackgroundNotificationStreak() }
@@ -645,7 +648,7 @@ final class AppSettings {
             min(max($0, Self.largeExportThresholdRange.lowerBound),
                 Self.largeExportThresholdRange.upperBound)
         } ?? 3
-        self.includeUUID = defaults.object(forKey: Keys.includeUUID) as? Bool ?? false
+        self.includeUUID = defaults.object(forKey: Keys.includeUUID) as? Bool ?? Self.includeUUIDDefault
         self.hasRequestedAuthorization = defaults.bool(forKey: Keys.hasRequestedAuth)
 
         if endpointStore.supportsSynchronousAccess {
