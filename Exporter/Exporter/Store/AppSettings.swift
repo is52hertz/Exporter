@@ -569,6 +569,10 @@ final class AppSettings {
     static func migrateIncludeUUIDIfNeeded(in defaults: UserDefaults) {
         guard !defaults.bool(forKey: Keys.includeUUIDMigrationV1) else { return }
         if defaults.object(forKey: Keys.includeUUID) as? Bool == false {
+            // 与平时改 UUID 一样作废旧配置的通知状态：清掉连续失败计数，丢弃展示版本（构造时会重新生成）。
+            // 只在真的从关改开时做，之后的普通启动不再清。
+            defaults.set(0, forKey: Keys.backgroundFailures)
+            defaults.removeObject(forKey: Keys.backgroundNoticeRevisions)
             defaults.set(true, forKey: Keys.includeUUID)
         }
         defaults.set(true, forKey: Keys.includeUUIDMigrationV1)

@@ -172,7 +172,8 @@ resolution and routing; the name itself does not authenticate the receiver. Try 
 your local network first and allow local network access if iOS asks. The app only switches to the
 backup if the primary could not be reached at all (connection failure, timeout before connecting,
 host not found) and it can confirm no request reached the primary. A TLS or certificate failure
-on the primary is reported as an error and never sent to the backup. It never follows redirects or
+on the primary, or any failure after its secure handshake has started, is reported as an error and
+never sent to the backup; certificate errors are named as such in the alert and in the last-send line. It never follows redirects or
 switches after an HTTP response. If the result is unconfirmed, check the receiver before resending. No
 private APIs or arbitrary code execution.
 

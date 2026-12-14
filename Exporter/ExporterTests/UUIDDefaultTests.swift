@@ -54,14 +54,54 @@ struct UUIDDefaultTests {
         }
     }
 
-    /// 已是开、没有标记：不改值，只记标记。
+    /// 已是开、没有标记：不改值，只记标记，也不清通知状态。
     @Test func upgradeFromStoredOnOnlyMarksMigrated() throws {
         try withDefaults { defaults in
             defaults.set(true, forKey: Self.key)
+            defaults.set(3, forKey: Self.failuresKey)
+            let revisions = Self.revisions()
+            defaults.set(revisions, forKey: Self.revisionsKey)
             #expect(AppSettings(defaults: defaults).includeUUID)
             #expect(defaults.object(forKey: Self.key) as? Bool == true)
             #expect(defaults.bool(forKey: Self.migrationKey))
+            #expect(defaults.integer(forKey: Self.failuresKey) == 3)
+            #expect(defaults.dictionary(forKey: Self.revisionsKey) as? [String: String] == revisions)
         }
+    }
+
+    /// 旧关改开等同于改了 UUID 设置：清掉连续失败计数（旧计数 3 = 已提醒过）并作废旧展示版本，
+    /// 新配置连续两次未确认能再次提醒。之后的普通重启不再清。
+    @Test func migrationResetsTheFailureStreakAndNoticeVersionOnlyOnce() throws {
+        try withDefaults { defaults in
+            defaults.set(false, forKey: Self.key)
+            defaults.set(3, forKey: Self.failuresKey)
+            let old = Self.revisions()
+            defaults.set(old, forKey: Self.revisionsKey)
+
+            let settings = AppSettings(defaults: defaults)
+            #expect(settings.includeUUID)
+            #expect(defaults.integer(forKey: Self.failuresKey) == 0)
+            let fresh = try #require(defaults.dictionary(forKey: Self.revisionsKey) as? [String: String])
+            for kind in AppSettings.BackgroundNoticeKind.allCases {
+                #expect(fresh[kind.rawValue] != nil && fresh[kind.rawValue] != old[kind.rawValue], "旧展示版本作废")
+            }
+            #expect(!settings.recordUnconfirmedBackgroundSend())
+            #expect(settings.recordUnconfirmedBackgroundSend(), "新配置连续两次未确认可再次提醒")
+            settings.markBackgroundFailureNoticeScheduled()
+
+            let relaunched = AppSettings(defaults: defaults)
+            #expect(relaunched.includeUUID)
+            #expect(defaults.integer(forKey: Self.failuresKey) == 3, "普通重启不清计数")
+            #expect(defaults.dictionary(forKey: Self.revisionsKey) as? [String: String] == fresh, "普通重启不换版本")
+            #expect(!relaunched.recordUnconfirmedBackgroundSend(), "这一轮已提醒过，不重复提醒")
+        }
+    }
+
+    private static let failuresKey = "settings.backgroundFailures"
+    private static let revisionsKey = "settings.backgroundNoticeRevisions.v1"
+
+    private static func revisions() -> [String: String] {
+        Dictionary(uniqueKeysWithValues: AppSettings.BackgroundNoticeKind.allCases.map { ($0.rawValue, UUID().uuidString) })
     }
 
     /// 后台启动：与前台一样先构造设置，再由 BackgroundDelivery 读取推送配置——读到的是迁移后的值。

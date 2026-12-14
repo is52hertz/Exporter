@@ -25,7 +25,7 @@ nonisolated struct SendAttempt: Codable, Equatable, Sendable {
             switch error as? SenderError {
             case .missingEndpoint?, .invalidURL(_)?, .insecureScheme(_)?, .embeddedCredentials?, .invalidBackupEndpoint?:
                 return nil
-            case .unconfirmedDelivery?, .interruptedSuccessResponse(_)?:
+            case .unconfirmedDelivery?, .interruptedSuccessResponse(_)?, .secureConnectionFailed(deliveryUnconfirmed: true)?:
                 self = .deliveryUnconfirmed
             case .httpStatus(let code)?:
                 self = .failure(httpStatus: code)
@@ -35,9 +35,38 @@ nonisolated struct SendAttempt: Codable, Equatable, Sendable {
         }
     }
 
+    /// 没有最终 HTTP 状态时的固定原因（只存类别，不存地址、系统错误文本或凭据）。
+    enum Reason: String, Codable, Equatable, Sendable {
+        case secureConnection
+
+        init?(sendError error: Error) {
+            guard case .secureConnectionFailed? = error as? SenderError else { return nil }
+            self = .secureConnection
+        }
+    }
+
     let date: Date
     let origin: SendReceipt.Origin
     let outcome: Outcome
+    /// 旧存档没有这个字段；未知值按没有原因处理，不让整条记录读不出。
+    let reason: Reason?
+
+    init(date: Date, origin: SendReceipt.Origin, outcome: Outcome, reason: Reason? = nil) {
+        self.date = date
+        self.origin = origin
+        self.outcome = outcome
+        self.reason = reason
+    }
+
+    private enum CodingKeys: String, CodingKey { case date, origin, outcome, reason }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        date = try container.decode(Date.self, forKey: .date)
+        origin = try container.decode(SendReceipt.Origin.self, forKey: .origin)
+        outcome = try container.decode(Outcome.self, forKey: .outcome)
+        reason = (try? container.decodeIfPresent(Reason.self, forKey: .reason)) ?? nil
+    }
 
     /// 不从当前设置或不匹配的旧回执推断这次发送的主机。两处都有送达时不关联主机。
     func confirmedHost(from receipt: SendReceipt?) -> String? {

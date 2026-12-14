@@ -314,12 +314,18 @@ struct ContentView: View {
             }
         case .deliveryUnconfirmed:
             sendSummary(date: attempt.date, origin: attempt.origin, symbol: "questionmark.circle.fill", color: .orange) {
-                Text("发送结果未确认 · 再发可能重复")
+                if attempt.reason == .secureConnection {
+                    Text("发送结果未确认 · 安全连接或证书错误 · 再发可能重复")
+                } else {
+                    Text("发送结果未确认 · 再发可能重复")
+                }
             }
         case .failure(let code):
             sendSummary(date: attempt.date, origin: attempt.origin, symbol: "exclamationmark.triangle.fill", color: .red) {
                 if let code {
                     Text("发送失败 · 服务器返回 \(code)")
+                } else if attempt.reason == .secureConnection {
+                    Text("发送失败 · 安全连接或证书错误")
                 } else {
                     Text("发送失败")
                 }
