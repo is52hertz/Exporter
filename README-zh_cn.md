@@ -60,12 +60,17 @@ Exporter 读取**你授权的** HealthKit 数据，归一化为单一、带版�
   （一条样本一行）、特殊类型的逐指标 `extraColumns`、可选的顶层 `profile`、ISO-8601 时间，以及去重的
   `sources` 索引。由自定义字符串序列化器（非 `JSONEncoder`）输出，兼顾速度与精确排版。
 - ⏱️ **两种读取模式** —— **增量**（`HKAnchoredObjectQuery` + *延迟提交 anchor*，取消导出绝不前移你的
-  同步游标）与**指定日期段**（`HKSampleQuery`）。
+  导出进度）与**指定时间段**（`HKSampleQuery`）。
 - 📤 **本地或远程导出** —— 用 `ShareLink` 分享 / 复制 `.json`，或带可选 `Authorization` 头 POST 到你的
-  端点。未配置端点时优雅降级为本机预览。发送到远程端点始终是一次明确、需确认的动作。
+  端点（二者都存在钥匙串里）。未配置端点时优雅降级为本机预览。手动发送只在你点预览里的「发送到 API」时发生；
+  保留的文件改发到另一个地址前会先确认。
+- 🔁 **手动发送可恢复** —— 手动发送失败或结果未确认时，文件保留 72 小时，可在首页重新打开。不会自动重发。
+- 🛰️ **可选的后台推送** —— 默认关闭；只有在「设置」里点「完成」后才开启（点「取消」不会开启，关闭立即生效）。
+  HealthKit 报告新数据时，按每页最多 5000 条发送所选的常规样本，每次唤醒约 25 秒内收尾。后台进度与手动导出
+  进度分开保存，接收端确认收到一页后才前移。可选的本机通知（默认关闭）不显示地址。
 - ⚡ **不阻塞主线程** —— 数据模型、HealthKit 查询、JSON 编码、网络都是 `nonisolated` / `Sendable`；
-  查询用 `withThrowingTaskGroup` 并发（有界窗口），编码在 detached 任务上跑。大导出落盘到临时文件——
-  UI 只持有摘要 + 截断预览，绝不常驻整份 JSON 字符串。
+  查询用 `withThrowingTaskGroup` 并发（有界窗口），编码在 detached 任务上跑。导出按约 64 KB 分块写入
+  App 的导出文件夹（不进备份），发送时直接从文件上传——UI 只持有摘要 + 截断预览，绝不常驻整份 JSON 字符串。
 - 🪟 **Liquid Glass 界面** —— iOS 26 上 SwiftUI 优先、符合 HIG，支持浅 / 深色、动态字体与 VoiceOver。
 
 ---
@@ -104,8 +109,9 @@ Exporter 读取**你授权的** HealthKit 数据，归一化为单一、带版�
 
 ## 💻 运行要求
 
-- **iPhone**，**iOS 26+**（部署目标 26.5）。
-- 构建需 **Xcode 26**。不支持 macOS / watchOS / iPadOS（仅 iPhone 上的 HealthKit）。
+- **iPhone**，**iOS 26+**（部署目标 26.5）。App target 也列了 iPad 设备类型（以及通过 iPad 兼容运行的
+  Apple Vision），但只为 iPhone 设计和测试。
+- 构建需 **Xcode 26**。不支持 macOS / watchOS。
 
 ---
 
@@ -124,7 +130,7 @@ open Exporter/Exporter.xcodeproj      # 用 Xcode 26 打开，连真机后 ⌘R
 xcodebuild -project Exporter/Exporter.xcodeproj -scheme Exporter \
   -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17 Pro' build
 
-# 测试（JSON 序列化器 + 指标目录单测）
+# 单元测试
 xcodebuild test -project Exporter/Exporter.xcodeproj -scheme Exporter \
   -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
   -only-testing:ExporterTests
