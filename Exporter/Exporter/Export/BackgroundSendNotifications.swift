@@ -20,16 +20,33 @@ final class BackgroundSendNotifications {
     private var inFlightAdds: [Kind: [CheckedContinuation<Void, Never>]] = [:]
     private let logger = Logger(subsystem: "cn.Teethe.Exporter", category: "BackgroundSendNotifications")
 
+    /// 系统通知中心的三个入口。线上用 `.system`；测试注入假的，不碰真实的通知服务
+    /// （模拟器上它第一次回复可能要几十秒，撤回又是主线程上的同步调用）。
+    struct SystemCenter {
+        var authorization: @MainActor () async -> Authorization
+        var schedule: @MainActor (UNNotificationRequest) async throws -> Void
+        var removeNotice: @MainActor (String) -> Void
+
+        static let system = SystemCenter(
+            authorization: { await BackgroundSendNotifications.authorizationStatus() },
+            schedule: { request in try await UNUserNotificationCenter.current().add(request) },
+            removeNotice: { identifier in
+                let center = UNUserNotificationCenter.current()
+                center.removePendingNotificationRequests(withIdentifiers: [identifier])
+                center.removeDeliveredNotifications(withIdentifiers: [identifier])
+            })
+    }
+
+    convenience init(settings: AppSettings, center: SystemCenter) {
+        self.init(settings: settings, authorization: center.authorization,
+                  schedule: center.schedule, removeNotice: center.removeNotice)
+    }
+
+    /// 三个入口都必须显式给出（没有默认的系统实现），测试不会在不经意间接到真实通知中心。
     init(settings: AppSettings,
-         authorization: @escaping @MainActor () async -> Authorization = { await BackgroundSendNotifications.authorizationStatus() },
-         schedule: @escaping @MainActor (UNNotificationRequest) async throws -> Void = { request in
-             try await UNUserNotificationCenter.current().add(request)
-         },
-         removeNotice: @escaping @MainActor (String) -> Void = { identifier in
-             let center = UNUserNotificationCenter.current()
-             center.removePendingNotificationRequests(withIdentifiers: [identifier])
-             center.removeDeliveredNotifications(withIdentifiers: [identifier])
-         }) {
+         authorization: @escaping @MainActor () async -> Authorization,
+         schedule: @escaping @MainActor (UNNotificationRequest) async throws -> Void,
+         removeNotice: @escaping @MainActor (String) -> Void) {
         self.settings = settings
         self.authorization = authorization
         self.schedule = schedule
@@ -54,11 +71,14 @@ final class BackgroundSendNotifications {
         try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
     }
 
-    func report(_ result: BackgroundPush.ResultNotice) async {
-        guard settings.backgroundPushEnabled, !Task.isCancelled else { return }
+    /// isLive：这次通知所属的推送轮是否仍有效（含单调时钟期限）。期限的计时任务可能晚于期限才运行，
+    /// 所以每次异步等待之后（查询权限、等上一条同类通知）和真正安排之前都重新核对；
+    /// 系统添加返回时才发现已到期，就按撤销处理，不把失败标记为已通知。
+    func report(_ result: BackgroundPush.ResultNotice, isLive: @escaping @MainActor () -> Bool = { true }) async {
+        guard settings.backgroundPushEnabled, !Task.isCancelled, isLive() else { return }
         let kind: Kind
         switch result {
-        case .success:
+        case .success, .splitSuccess:
             settings.clearBackgroundFailures()
             kind = .success
         case .notConfirmed:
@@ -68,14 +88,14 @@ final class BackgroundSendNotifications {
         }
 
         guard let revision = settings.backgroundNoticeRevision(for: kind),
-              await authorization() == .allowed, isCurrent(revision, for: kind) else { return }
+              await authorization() == .allowed, isCurrent(revision, for: kind), isLive() else { return }
         // Fixed IDs require an obsolete add to finish (and be removed) before a
         // replacement of that kind can be added. Recovery itself never waits here.
         while inFlightAdds[kind] != nil {
             await withCheckedContinuation { inFlightAdds[kind, default: []].append($0) }
-            guard isCurrent(revision, for: kind) else { return }
+            guard isCurrent(revision, for: kind), isLive() else { return }
         }
-        guard kind != .failure || settings.backgroundFailureNoticeIsEligible else { return }
+        guard kind != .failure || settings.backgroundFailureNoticeIsEligible, isLive() else { return }
         inFlightAdds[kind] = []
         defer { inFlightAdds.removeValue(forKey: kind)?.forEach { $0.resume() } }
 
@@ -86,7 +106,7 @@ final class BackgroundSendNotifications {
             // Withdraw again, before releasing the fixed identifier for a new add.
             if settings.backgroundNoticeRevision(for: kind) != revision {
                 removeNotice(request.identifier)
-            } else if Task.isCancelled {
+            } else if Task.isCancelled || !isLive() {
                 settings.revokeBackgroundNotices([kind])
             } else if kind == .failure {
                 settings.markBackgroundFailureNoticeScheduled()
@@ -139,6 +159,10 @@ final class BackgroundSendNotifications {
             case .backup:
                 content.body = String(localized: "已发送 \(count) 条样本 · 备用地址")
             }
+        case .splitSuccess(let primary, let backup):
+            content.interruptionLevel = .passive
+            content.title = String(localized: "后台推送完成")
+            content.body = String(localized: "已发送 \(primary + backup) 条样本 · 主地址 \(primary) 条 · 备用地址 \(backup) 条")
         case .notConfirmed:
             content.interruptionLevel = .active
             content.sound = .default

@@ -196,6 +196,9 @@ struct ContentView: View {
                 if let status = model.statusMessage {
                     Text(status)
                 }
+                if model.settings.backgroundPushEnabled, model.settings.backgroundReadStatus.needsAttention {
+                    backgroundReadNotice(model.settings.backgroundReadStatus)
+                }
                 if let attempt = model.settings.lastSendAttempt {
                     lastSendAttempt(attempt)
                 } else if let receipt = model.settings.lastSendReceipt {
@@ -211,6 +214,35 @@ struct ContentView: View {
         }
     }
 
+    /// 后台读取状态：与发送结果分开显示，读不出时进度保留、之后自动重试。
+    private func backgroundReadNotice(_ status: BackgroundReadStatus) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label {
+                switch status.unreadable {
+                case .all?:
+                    Text("后台暂时无法读取健康数据，解锁后会重试。")
+                case .partial(let count)?:
+                    Text("后台暂时无法读取其中 \(count) 项健康数据，之后会自动重试。")
+                case .interrupted?:
+                    Text("后台读取健康数据超时，之后会自动重试。")
+                case nil:
+                    Text("后台暂时无法订阅健康数据更新，解锁或重新打开应用后会重试。")
+                }
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .accessibilityHidden(true)
+            }
+            if let date = status.lastSuccessfulRead {
+                Text("上次成功读取 · \(Self.sendDateFormatter.string(from: date))")
+            } else {
+                Text("后台尚未成功读取过健康数据")
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("background-read-status")
+    }
+
     @ViewBuilder
     private func lastSendAttempt(_ attempt: SendAttempt) -> some View {
         switch attempt.outcome {
@@ -223,6 +255,10 @@ struct ContentView: View {
                 case (.primary, nil): Text("已发送 \(count) 条样本 · 主地址")
                 case (.backup, nil): Text("已发送 \(count) 条样本 · 备用地址")
                 }
+            }
+        case .splitSuccess(let primary, let backup):
+            sendSummary(date: attempt.date, origin: attempt.origin, symbol: "checkmark.circle.fill", color: .green) {
+                Text("已发送 \(primary + backup) 条样本 · 主地址 \(primary) 条 · 备用地址 \(backup) 条")
             }
         case .deliveryUnconfirmed:
             sendSummary(date: attempt.date, origin: attempt.origin, symbol: "questionmark.circle.fill", color: .orange) {

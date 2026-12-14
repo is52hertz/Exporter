@@ -380,6 +380,15 @@ final class AppSettings {
         }
     }
 
+    /// 后台读取健康数据的状态（上次成功读取 / 暂时读不出），与发送结果分开，不产生发送记录。
+    var backgroundReadStatus: BackgroundReadStatus {
+        didSet {
+            guard backgroundReadStatus != oldValue else { return }
+            let stored = try? JSONEncoder().encode(backgroundReadStatus)
+            defaults.set(stored, forKey: Keys.backgroundReadStatus)
+        }
+    }
+
     /// 可选 Authorization 头的值，如 "Bearer xxx"。
     var authorizationHeader: String {
         get { endpointDraft.authorizationHeader }
@@ -542,6 +551,9 @@ final class AppSettings {
         self.lastSendAttempt = defaults.data(forKey: Keys.lastSendAttempt).flatMap {
             try? JSONDecoder().decode(SendAttempt.self, from: $0)
         }
+        self.backgroundReadStatus = defaults.data(forKey: Keys.backgroundReadStatus).flatMap {
+            try? JSONDecoder().decode(BackgroundReadStatus.self, from: $0)
+        } ?? .initial
         self.backgroundNoticeRevisions = Self.loadBackgroundNoticeRevisions(from: defaults)
         let selection = Self.loadSelectedMetrics(from: defaults)
         var pushEnabled = defaults.bool(forKey: Keys.backgroundPushEnabled)
@@ -667,6 +679,7 @@ final class AppSettings {
         static let backupEndpoint = "settings.backupEndpoint"
         static let lastSendReceipt = "settings.lastSendReceipt"
         static let lastSendAttempt = "settings.lastSendAttempt.v1"
+        static let backgroundReadStatus = "settings.backgroundReadStatus.v1"
         static let authHeader = "settings.authHeader"
         static let backgroundPushEnabled = "settings.backgroundPushEnabled"
         static let backgroundPushNeedsReview = "settings.backgroundPushNeedsReview"

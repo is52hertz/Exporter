@@ -5,6 +5,21 @@ import UserNotifications
 
 @MainActor
 struct BackgroundSendNotificationsTests {
+    @Test func testDeliveriesRouteRevocationsToTheFakeCenter() async throws {
+        // 守门：测试里构造的 BackgroundDelivery 撤回通知时只到假通知中心，不会去等真实的通知服务。
+        let suite = "BackgroundSendNotificationsTests.wiring.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: defaults)
+        if !settings.hasEndpoint { settings.endpoint = "https://original.example.test/export" }
+        settings.backgroundPushEnabled = true
+        let fake = FakeNotificationCenter()
+        let delivery = BackgroundDelivery(settings: settings, health: HealthKitManager(), environment: .forTests(fake))
+        settings.backgroundPushEnabled = false
+        #expect(fake.removed == [BackgroundSendNotifications.successIdentifier, BackgroundSendNotifications.failureIdentifier])
+        withExtendedLifetime(delivery) {}
+    }
+
     @Test func freshAndPreviouslyInstalledDefaultsDoNotNotify() async {
         let fixture = Fixture()
         #expect(fixture.settings.backgroundNotificationMode == .off)
@@ -72,6 +87,96 @@ struct BackgroundSendNotificationsTests {
         await fixture.notifications.report(.success(sampleCount: 42, destination: .primary))
         #expect(fixture.requests.count == 2)
         #expect(fixture.requests.last?.content.body != request.content.body)
+    }
+
+    /// 一轮里主、备用地址都有送达：通知写总数和两处各自的条数，不写地址。
+    @Test func splitSuccessNoticeShowsPerDestinationCounts() async throws {
+        let fixture = Fixture()
+        fixture.settings.backgroundNotificationMode = .all
+        fixture.settings.endpoint = "https://private.example.test"
+        await fixture.notifications.report(.splitSuccess(primaryCount: 5000, backupCount: 2))
+        let request = try #require(fixture.requests.first)
+        #expect(request.identifier == BackgroundSendNotifications.successIdentifier)
+        #expect(request.content.body.contains(5002.formatted()))
+        #expect(request.content.body.contains(5000.formatted()))
+        #expect(request.content.body.contains("主地址"))
+        #expect(request.content.body.contains("备用地址"))
+        #expect(!request.content.body.contains("private"))
+        #expect(request.content.interruptionLevel == .passive)
+    }
+
+    // MARK: 本轮有效性（含时钟）复核（Sol 648 · 2）
+
+    /// 权限查询挂起期间时钟过了本轮期限（计时任务没运行，任务没取消、设置版本也没变）：放开后一次也不安排；
+    /// 失败没有标记为已通知，下一轮仍有效时照常提醒。
+    @Test func expiryDuringPermissionLookupSchedulesNothing() async throws {
+        let fixture = Fixture()
+        fixture.settings.backgroundNotificationMode = .failures
+        await fixture.notifications.report(.notConfirmed)
+        let clock = TestClock()
+        let deadline = clock.now.advanced(by: .seconds(25))
+        let gate = BackgroundPushTests.Gate()
+        fixture.authorizationGate = gate
+        let report = Task { await fixture.notifications.report(.notConfirmed, isLive: { clock.now < deadline }) }
+        await gate.untilWaiting(1)
+        clock.advance(by: .seconds(26))
+        gate.open()
+        await report.value
+        #expect(fixture.requests.isEmpty)
+        #expect(fixture.settings.backgroundFailureNoticeIsEligible, "没有标记为已通知")
+
+        fixture.authorizationGate = nil
+        await fixture.notifications.report(.notConfirmed)
+        #expect(fixture.requests.map(\.identifier) == [BackgroundSendNotifications.failureIdentifier])
+    }
+
+    /// 等上一条同类通知添加完成期间过了期限：不再安排。
+    @Test func expiryWhileWaitingForThePreviousAddSchedulesNothing() async throws {
+        let fixture = Fixture()
+        fixture.settings.backgroundNotificationMode = .all
+        let gate = BackgroundPushTests.Gate()
+        fixture.whileScheduling = { await gate.wait() }
+        let first = Task { await fixture.notifications.report(.success(sampleCount: 1, destination: .primary)) }
+        await gate.untilWaiting(1)
+        let clock = TestClock()
+        let deadline = clock.now.advanced(by: .seconds(25))
+        let second = Task { await fixture.notifications.report(.success(sampleCount: 2, destination: .primary),
+                                                             isLive: { clock.now < deadline }) }
+        // 第二条已查过权限、正在等第一条添加完成。
+        while fixture.authorizationChecks < 2 { await Task.yield() }
+        for _ in 0..<5 { await Task.yield() }
+        clock.advance(by: .seconds(26))
+        fixture.whileScheduling = nil
+        gate.open()
+        await first.value
+        await second.value
+        #expect(fixture.requests.count == 1, "第二条在等待后复核时已过期限")
+    }
+
+    /// 系统添加挂起，返回时本轮已过期限：按已有规则撤回，失败不标记为已通知，下一轮仍有效时照常提醒。
+    @Test func expiryDuringAddRevokesAndKeepsTheFailureUnnotified() async throws {
+        let fixture = Fixture()
+        fixture.settings.backgroundNotificationMode = .failures
+        await fixture.notifications.report(.notConfirmed)
+        let clock = TestClock()
+        let deadline = clock.now.advanced(by: .seconds(25))
+        let gate = BackgroundPushTests.Gate()
+        fixture.whileScheduling = { await gate.wait() }
+        let report = Task { await fixture.notifications.report(.notConfirmed, isLive: { clock.now < deadline }) }
+        await gate.untilWaiting(1)
+        clock.advance(by: .seconds(26))
+        gate.open()
+        await report.value
+        fixture.whileScheduling = nil
+
+        let added = try #require(fixture.requests.first)
+        #expect(fixture.requests.count == 1)
+        #expect(fixture.removedNotices.last == BackgroundSendNotifications.failureIdentifier, "撤回")
+        #expect(fixture.presentationOptions(for: added).isEmpty, "旧版本不能再显示")
+        #expect(fixture.settings.backgroundFailureNoticeIsEligible, "没有标记为已通知")
+
+        await fixture.notifications.report(.notConfirmed)
+        #expect(fixture.requests.count == 2, "下一轮仍会提醒")
     }
 
     @Test func deniedPermissionDoesNotScheduleAndSchedulingCanRetryOnNextFailure() async {
@@ -300,6 +405,8 @@ struct BackgroundSendNotificationsTests {
         var authorizationChecks = 0
         var failScheduling = false
         var beforeAuthorizationReturns: (() -> Void)?
+        /// 非 nil 时权限查询挂在这个闸门上。
+        var authorizationGate: BackgroundPushTests.Gate?
         var requests: [UNNotificationRequest] = []
         var removedNotices: [String] = []
         var noticeEvents: [String] = []
@@ -307,6 +414,7 @@ struct BackgroundSendNotificationsTests {
 
         lazy var notifications = BackgroundSendNotifications(settings: settings, authorization: { [unowned self] in
             authorizationChecks += 1
+            await authorizationGate?.wait()
             beforeAuthorizationReturns?()
             return authorization
         }, schedule: { [unowned self] request in

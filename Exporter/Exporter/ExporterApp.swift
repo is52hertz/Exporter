@@ -26,7 +26,7 @@ final class ExporterAppDelegate: NSObject, UIApplicationDelegate, UNUserNotifica
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         UNUserNotificationCenter.current().delegate = self
-        let delivery = BackgroundDelivery(settings: model.settings, health: model.health)
+        let delivery = BackgroundDelivery(settings: model.settings, health: model.health, environment: .init())
         self.delivery = delivery
         delivery.start()
         return true
