@@ -14,6 +14,7 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var expandedCategories: Set<HealthCategory> = []
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AccessibilityFocusState private var confirmTitleFocused: Bool
 
     var body: some View {
@@ -462,9 +463,10 @@ struct ContentView: View {
             .padding(.top, 4)
         }
         .padding(24)
-        .frame(maxWidth: 320)
+        // 辅助字号下放宽卡片，免得每行只剩几个字。
+        .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? 560 : 320)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
-        .padding(.horizontal, 40)
+        .padding(.horizontal, dynamicTypeSize.isAccessibilitySize ? 16 : 40)
         .padding(.vertical, 24)
     }
 
