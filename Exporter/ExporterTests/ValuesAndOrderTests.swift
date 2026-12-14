@@ -124,3 +124,64 @@ struct BleedingValueTests {
         #expect(HKCategoryValueVaginalBleeding.none.rawValue == 5)
     }
 }
+
+// MARK: - 17 · 同刻样本的固定顺序
+
+struct ExportOrderTests {
+    private static let exportedAt = Date(timeIntervalSince1970: 1_700_003_600)
+    private static let device = ExportDocument.DeviceInfo(model: "iPhone", os: "iOS 26.5")
+    private static let range = ExportDocument.ExportRange(mode: .incremental, start: nil, end: nil)
+    private static let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+    private static func sample(_ type: String, _ category: String, at offset: TimeInterval,
+                               source: String, uuid: String) -> HealthSample {
+        HealthSample(type: type, category: category, value: 1, stringValue: nil, unit: "count",
+                     start: t0.addingTimeInterval(offset), end: t0.addingTimeInterval(offset + 60),
+                     source: source, uuid: uuid)
+    }
+
+    /// 每个指标一份查询结果（各自按开始时间排序），模拟并行查询。
+    private static let parts: [[HealthSample]] = [
+        [sample("heartRate", "heart", at: 0, source: "Watch B", uuid: "BBBB"),
+         sample("heartRate", "heart", at: 0, source: "Watch A", uuid: "AAAA"),
+         sample("heartRate", "heart", at: 120, source: "Watch A", uuid: "CCCC")],
+        [sample("stepCount", "activity", at: 0, source: "iPhone", uuid: "ZZZZ"),
+         sample("stepCount", "activity", at: 120, source: "iPhone", uuid: "YYYY")],
+        [sample("futureMetric", "other", at: 0, source: "App", uuid: "0000")],
+        [sample("sleepAnalysis", "sleep", at: 0, source: "Sleep App", uuid: "1111")],
+    ]
+
+    private static func merged(_ order: [Int]) -> [HealthSample] {
+        order.flatMap { parts[$0] }.sorted(by: HealthSample.exportOrder)
+    }
+
+    @Test func sameInstantOrderedByCatalogThenUUID() {
+        let ordered = Self.merged([0, 1, 2, 3]).map(\.uuid)
+        // t0：stepCount（活动）→ heartRate（心脏，按 UUID）→ sleepAnalysis（睡眠）→ 目录外类型殿后；然后 t0+120。
+        #expect(ordered == ["ZZZZ", "AAAA", "BBBB", "1111", "0000", "YYYY", "CCCC"])
+    }
+
+    /// 固定导出时间，查询完成顺序反过来，写出的文件逐字节相同（含来源表与来源下标）；UUID 开关两种都测。
+    @Test(arguments: [false, true])
+    func reversedCompletionOrderWritesIdenticalFile(includeUUID: Bool) async throws {
+        let forward = Self.merged([0, 1, 2, 3])
+        // 完成顺序反过来，且每份结果内部也倒序到达。
+        let reversed = Array([3, 2, 1, 0].flatMap { Self.parts[$0] }.reversed()).sorted(by: HealthSample.exportOrder)
+        let a = try await ExportModel.produceArtifact(samples: forward, device: Self.device, range: Self.range,
+                                                      includeUUID: includeUUID, profile: nil, replacing: nil,
+                                                      exportedAt: Self.exportedAt)
+        defer { try? FileManager.default.removeItem(at: a.fileURL) }
+        let b = try await ExportModel.produceArtifact(samples: reversed, device: Self.device, range: Self.range,
+                                                      includeUUID: includeUUID, profile: nil, replacing: nil,
+                                                      exportedAt: Self.exportedAt)
+        defer { try? FileManager.default.removeItem(at: b.fileURL) }
+        let bytesA = try Data(contentsOf: a.fileURL)
+        let bytesB = try Data(contentsOf: b.fileURL)
+        #expect(bytesA == bytesB)
+        let document = ExportDocument(samples: forward, device: Self.device, range: Self.range,
+                                      includeUUID: includeUUID, exportedAt: Self.exportedAt)
+        #expect(document.sources == ["iPhone", "Watch A", "Watch B", "Sleep App", "App"])
+        #expect(String(decoding: bytesA, as: UTF8.self).contains("AAAA") == includeUUID)
+    }
+}
+

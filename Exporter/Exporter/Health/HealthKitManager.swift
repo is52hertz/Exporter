@@ -432,7 +432,8 @@ final class HealthKitManager {
                 }
             }
             try Task.checkCancellation()
-            return FetchOutcome(samples: all.sorted { $0.start < $1.start },
+            // 固定顺序（开始时间 → 目录顺序 → UUID），与各指标查询的完成先后无关。
+            return FetchOutcome(samples: all.sorted(by: HealthSample.exportOrder),
                                 pendingAnchors: anchors,
                                 isIncremental: mode == .incremental,
                                 skippedMetrics: skipped)
@@ -1289,7 +1290,7 @@ extension HealthKitManager {
                 failed.append(metric)
             }
         }
-        samples.sort { $0.start < $1.start }
+        samples.sort(by: HealthSample.exportOrder)
         return BackgroundPage(outcome: FetchOutcome(samples: samples, pendingAnchors: anchors,
                                                     isIncremental: true, skippedMetrics: skipped),
                               readMetrics: readMetrics, failedMetrics: failed, partialMetric: partial,

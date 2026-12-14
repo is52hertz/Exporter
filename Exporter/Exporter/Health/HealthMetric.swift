@@ -127,6 +127,10 @@ nonisolated struct HealthMetric: Hashable, Identifiable, Sendable {
     static let byRawValue: [String: HealthMetric] =
         Dictionary(uniqueKeysWithValues: registered.map { ($0.rawValue, $0) })
 
+    /// rawValue → 在注册表中的位置（目录顺序），用于同一时刻样本的固定排序。
+    static let catalogRank: [String: Int] =
+        Dictionary(uniqueKeysWithValues: registered.enumerated().map { ($0.element.rawValue, $0.offset) })
+
     // MARK: - 注册表
 
     private static func q(_ raw: String, _ unit: String, _ cat: HealthCategory, _ name: String) -> HealthMetric {

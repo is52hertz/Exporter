@@ -46,3 +46,19 @@ nonisolated struct HealthSample: Identifiable, Hashable, Sendable {
         self.extra = extra
     }
 }
+
+extension HealthSample {
+    /// 导出顺序：开始时间 → 目录顺序（HealthMetric.registered，未知类型殿后按名称）→ 样本 UUID。
+    /// 不依赖并行查询的完成先后，同一时刻的样本、来源表和来源下标每次都相同。
+    /// 关闭「包含 UUID」时也按 UUID 定序：UUID 只参与排序，不写入文件。
+    nonisolated static func exportOrder(_ a: HealthSample, _ b: HealthSample) -> Bool {
+        if a.start != b.start { return a.start < b.start }
+        if a.type != b.type {
+            let rankA = HealthMetric.catalogRank[a.type] ?? Int.max
+            let rankB = HealthMetric.catalogRank[b.type] ?? Int.max
+            if rankA != rankB { return rankA < rankB }
+            return a.type < b.type
+        }
+        return a.uuid < b.uuid
+    }
+}
