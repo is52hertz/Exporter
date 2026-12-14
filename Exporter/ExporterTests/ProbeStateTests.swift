@@ -503,4 +503,16 @@ struct ProbeStateTests {
         #expect(f.fake.calls.count == queried.count)
         #expect(categories.allSatisfy { f.model.probeStates[$0] == .finished })
     }
+
+    /// 读屏播报：条数从无到有时播一次（含确认层出现时已有条数），其他变化不播。
+    @Test func estimateAnnouncementOnlyOnNilToNumber() {
+        var confirm = ExportModel.LargeExportConfirm(spanText: "", estimatedCount: nil, recentDays: 3)
+        #expect(ExportModel.estimateAnnouncement(previousCount: nil, confirm: confirm) == nil)
+        confirm.estimatedCount = 120
+        #expect(ExportModel.estimateAnnouncement(previousCount: nil, confirm: confirm) == "约 120 条样本")
+        #expect(ExportModel.estimateAnnouncement(previousCount: 100, confirm: confirm) == nil)
+        confirm.estimateIsLowerBound = true
+        #expect(ExportModel.estimateAnnouncement(previousCount: nil, confirm: confirm) == "至少 120 条样本")
+        #expect(ExportModel.estimateAnnouncement(previousCount: 120, confirm: nil) == nil)
+    }
 }

@@ -6,8 +6,8 @@
 //  采用原生 SwiftUI 组件，自动获得 iOS 26 Liquid Glass 外观。
 //
 
-import Accessibility
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @Bindable var model: ExportModel
@@ -78,6 +78,14 @@ struct ContentView: View {
         // 确认层盖在整个导航栈之上，导航栏按钮也点不到。
         .overlay {
             confirmOverlay
+        }
+        // 挂在常驻视图上（不随确认层挂载）：条数从无到有时播报一次，包括确认层出现的第一帧就已有条数
+        // （估算很快返回、读后兜底）。排队播报，不打断焦点落到标题时的朗读。
+        .onChange(of: model.confirm?.estimatedCount) { old, _ in
+            guard let text = ExportModel.estimateAnnouncement(previousCount: old, confirm: model.confirm) else { return }
+            let queued = NSAttributedString(string: text,
+                                            attributes: [.accessibilitySpeechQueueAnnouncement: true])
+            UIAccessibility.post(notification: .announcement, argument: queued)
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
@@ -399,12 +407,6 @@ struct ContentView: View {
             .accessibilityAddTraits(.isModal)
             .accessibilityAction(.escape) { model.confirmCancel() }
             .onAppear { confirmTitleFocused = true }
-            .onChange(of: confirm.estimatedCount) { old, new in
-                // 估算填入后「继续全部」才可点：读屏用户听不到界面变化，播报一次条数。
-                guard old == nil, let new else { return }
-                let text = confirm.estimateIsLowerBound ? "至少 \(new) 条样本" : "约 \(new) 条样本"
-                AccessibilityNotification.Announcement(text).post()
-            }
         }
     }
 

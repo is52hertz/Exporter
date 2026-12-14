@@ -160,6 +160,12 @@ final class ExportModel {
         var estimateIsLowerBound = false
     }
 
+    /// 估算条数从无到有时的读屏播报（复用弹层里的文案）；其他变化不播报。internal：供单测。
+    static func estimateAnnouncement(previousCount: Int?, confirm: LargeExportConfirm?) -> String? {
+        guard previousCount == nil, let confirm, let count = confirm.estimatedCount else { return nil }
+        return confirm.estimateIsLowerBound ? "至少 \(count) 条样本" : "约 \(count) 条样本"
+    }
+
     /// 预览摘要里展示的单指标条数。后台任务中构造，需脱离 MainActor 隔离。
     nonisolated struct MetricCount: Identifiable, Sendable {
         let type: String
