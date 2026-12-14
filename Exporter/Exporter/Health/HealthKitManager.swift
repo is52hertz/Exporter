@@ -106,21 +106,25 @@ final class HealthKitManager {
     private nonisolated let queryEngine: HealthQueryEngine
     /// 后台分页查询与进度归档；单测注入，线上为 nil（用 HKAnchoredObjectQuery 与 AnchorStore.archive）。
     private nonisolated let backgroundQuery: BackgroundQuery?
+    /// 授权状态查询（是否已决）；单测注入可暂停的假实现，线上为 nil（查 HealthKit）。
+    private nonisolated let authorizationStatusQuery: (@Sendable ([HealthMetric]) async -> Bool)?
 
     init(anchorStore: AnchorStore = AnchorStore(),
          backgroundAnchorStore: AnchorStore = AnchorStore(keyPrefix: "backgroundAnchor"),
          queryEngine: HealthQueryEngine? = nil,
-         backgroundQuery: BackgroundQuery? = nil) {
+         backgroundQuery: BackgroundQuery? = nil,
+         authorizationStatusQuery: (@Sendable ([HealthMetric]) async -> Bool)? = nil) {
         let store = HKHealthStore()
         self.healthStore = store
         self.anchorStore = anchorStore
         self.backgroundAnchorStore = backgroundAnchorStore
         self.queryEngine = queryEngine ?? .live(store)
         self.backgroundQuery = backgroundQuery
+        self.authorizationStatusQuery = authorizationStatusQuery
     }
 
     /// 同时进行的 HealthKit 查询上限（全量近 200 类型，避免无界并发）。
-    private nonisolated static let maxConcurrentQueries = 12
+    nonisolated static let maxConcurrentQueries = 12
 
     /// 是否已发起过授权请求（HealthKit 不暴露读权限的具体状态，仅记录是否请求过）。
     private(set) var hasRequestedAuthorization = false
@@ -263,7 +267,8 @@ final class HealthKitManager {
 
     /// 授权是否已决（系统不会再弹面板）。已决后只能引导用户去系统设置 / 健康 App 修改。
     nonisolated func isAuthorizationDetermined(for metrics: [HealthMetric]) async -> Bool {
-        await authorizationRequestStatus(for: metrics) == .unnecessary
+        if let authorizationStatusQuery { return await authorizationStatusQuery(metrics) }
+        return await authorizationRequestStatus(for: metrics) == .unnecessary
     }
 
     /// 最近样本探测的结果（首页指标副标题）。
@@ -286,7 +291,7 @@ final class HealthKitManager {
         } catch where Self.isExplicitlyUnauthorized(error) {
             return .empty
         } catch {
-            // 含取消：取消的探测结果会被调用方按代次丢弃。
+            // 含取消：调用方（ExportModel）丢弃被取消或已作废的探测结果，不记成「未能读取」。
             return .failed
         }
     }

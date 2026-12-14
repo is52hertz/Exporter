@@ -101,9 +101,30 @@ final class ExportModel {
     private(set) var probeStates: [HealthCategory: ProbeState] = [:]
     /// 每个分类当前这一轮探测的标识：只有仍是当前一轮的结果才写回，迟到的旧结果丢弃。
     private var probeGenerations: [HealthCategory: UUID] = [:]
+    /// 待派发的单项探测（所有分类共用一个有界窗口，按登记顺序派发）。
+    @ObservationIgnored private var probeQueue: [ProbeJob] = []
+    /// 已派发、还没收尾的单项探测。被取消的也留在这里直到它真正结束，所以窗口上限对在途查询始终成立。
+    @ObservationIgnored private var probeRunning: [UUID: (job: ProbeJob, task: Task<Void, Never>)] = [:]
+    /// 当前一轮里已经返回的结果：整个分类都返回后才一起写进 probeResults。
+    @ObservationIgnored private var probePartial: [HealthCategory: [HealthMetric: HealthKitManager.LatestProbe]] = [:]
+    /// 每一轮还没返回的指标。
+    @ObservationIgnored private var probePending: [UUID: Set<HealthMetric>] = [:]
+    /// 等某一轮结束（或被作废）的调用方。
+    @ObservationIgnored private var probeWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     /// 进入过后台（如去系统设置改权限）；回到前台时刷新可见分类。
     private var needsForegroundRefresh = false
     private var authorizationRefreshID: UUID?
+
+    /// 一项待派发的探测：只执行登记时的那一轮（generation），派发前和写回前都核对。
+    nonisolated private struct ProbeJob: Sendable {
+        let id = UUID()
+        let metric: HealthMetric
+        let category: HealthCategory
+        let generation: UUID
+    }
+
+    /// 仅供测试：在途（已派发未收尾）的单项探测数。
+    var probeInFlightCount: Int { probeRunning.count }
 
     enum ProbeState: Equatable {
         case loading
@@ -173,10 +194,20 @@ final class ExportModel {
     // MARK: 授权
 
     func refreshAuthorizationState() async {
-        // 部分类型不出现在授权面板（地区/设备功能限制），系统状态会永远停在 shouldRequest；
-        // 已成功请求过一次即视为已决（再请求面板也不会出现这些类型）。
+        await finishAuthorizationRefresh(beginAuthorizationRefresh())
+    }
+
+    /// 登记一次授权状态刷新：之前开始、还没返回的查询从这一刻起作废。不挂起。
+    private func beginAuthorizationRefresh() -> UUID {
         let id = UUID()
         authorizationRefreshID = id
+        return id
+    }
+
+    private func finishAuthorizationRefresh(_ id: UUID) async {
+        guard authorizationRefreshID == id else { return }
+        // 部分类型不出现在授权面板（地区/设备功能限制），系统状态会永远停在 shouldRequest；
+        // 已成功请求过一次即视为已决（再请求面板也不会出现这些类型）。
         if settings.hasRequestedAuthorization {
             authorizationDetermined = true
         } else {
@@ -283,32 +314,20 @@ final class ExportModel {
     }
 
     /// 探测一个分类下所有指标的最近样本；已探测过（或正在探测）的分类直接返回，force 时重新探测。
-    /// 新一轮开始时上一轮的结果作废：迟到的旧结果不会覆盖新结果。
+    /// 新一轮开始时上一轮立即作废（排队的不再派发，在途的停止），迟到的旧结果不会覆盖新结果。
     func probeCategory(_ category: HealthCategory, force: Bool = false) async {
         guard force || probeStates[category] == nil else { return }
-        let generation = UUID()
-        probeGenerations[category] = generation
-        probeStates[category] = .loading
-        let metrics = HealthMetric.registered.filter { $0.category == category }
-        // 刷新期间不展示上一轮的结果（可能已经过时，如刚在设置里撤销了权限）。
-        for metric in metrics { probeResults[metric] = nil }
-        let health = self.health
-        let results = await withTaskGroup(of: (HealthMetric, HealthKitManager.LatestProbe).self) { group -> [(HealthMetric, HealthKitManager.LatestProbe)] in
-            for metric in metrics {
-                group.addTask { (metric, await health.probeLatest(metric)) }
-            }
-            var acc: [(HealthMetric, HealthKitManager.LatestProbe)] = []
-            for await pair in group { acc.append(pair) }
-            return acc
-        }
-        guard probeGenerations[category] == generation else { return }
-        for (metric, result) in results { probeResults[metric] = result }
-        probeStates[category] = .finished
+        let generation = startProbeRound(category)
+        await waitForProbeRound(generation, category: category)
     }
 
-    /// 授权状态变化后重新探测已展开过的分类。
+    /// 授权状态变化后重新探测已展开过的分类。登记在一步里完成，之后才挂起。
     func reprobeKnownCategories() async {
-        await reprobe(Set(probeStates.keys))
+        let categories = HealthCategory.allCases.filter { probeStates[$0] != nil }
+        let rounds = categories.map { ($0, startProbeRound($0)) }
+        for (category, generation) in rounds {
+            await waitForProbeRound(generation, category: category)
+        }
     }
 
     /// 进入后台：回到前台时需要重新确认授权和探测结果（用户可能在系统设置里改了权限）。
@@ -318,26 +337,112 @@ final class ExportModel {
 
     /// 从后台回到前台：刷新授权状态，重新探测当前展开的分类；其他已探测的分类作废，再展开时重查。
     /// 没有进过后台（如只是下拉控制中心）时不刷新。
+    ///
+    /// 第一次挂起之前在主线程一步做完：作废之前所有轮次（不可见的清空，可见的清掉旧日期、登记本轮加载中和代次），
+    /// 并登记本次授权状态刷新。之后查授权和探测互不等待；更晚的一次回前台会让这一轮整体作废，
+    /// 这一轮迟到的授权结果和探测结果都写不回，也不会再开新一轮。
     func returnedToForeground(visible: Set<HealthCategory>) async {
         guard needsForegroundRefresh else { return }
         needsForegroundRefresh = false
-        for category in Array(probeStates.keys) where !visible.contains(category) {
+        for category in HealthCategory.allCases where !visible.contains(category) && probeStates[category] != nil {
+            invalidateProbes(category)
             probeStates[category] = nil
-            probeGenerations[category] = nil
-            for metric in HealthMetric.registered where metric.category == category {
-                probeResults[metric] = nil
-            }
         }
-        await refreshAuthorizationState()
-        await reprobe(visible)
+        let rounds = HealthCategory.allCases.filter(visible.contains).map { ($0, startProbeRound($0)) }
+        let authorizationID = beginAuthorizationRefresh()
+        await finishAuthorizationRefresh(authorizationID)
+        for (category, generation) in rounds {
+            await waitForProbeRound(generation, category: category)
+        }
     }
 
-    private func reprobe(_ categories: Set<HealthCategory>) async {
-        await withTaskGroup(of: Void.self) { group in
-            for category in categories {
-                group.addTask { await self.probeCategory(category, force: true) }
+    /// 登记一个分类的新一轮探测（不挂起）：作废旧一轮，清掉旧结果，标为加载中，把各指标排进共用窗口。
+    private func startProbeRound(_ category: HealthCategory) -> UUID {
+        invalidateProbes(category)
+        let generation = UUID()
+        probeGenerations[category] = generation
+        probeStates[category] = .loading
+        // 刷新期间不展示上一轮的结果（可能已经过时，如刚在设置里撤销了权限）。
+        let metrics = HealthMetric.registered.filter { $0.category == category }
+        var partial: [HealthMetric: HealthKitManager.LatestProbe] = [:]
+        for metric in metrics {
+            probeResults[metric] = nil
+            if metric.sampleType == nil {
+                partial[metric] = .empty
+            } else {
+                probeQueue.append(ProbeJob(metric: metric, category: category, generation: generation))
             }
         }
+        probePartial[category] = partial
+        probePending[generation] = Set(metrics.filter { $0.sampleType != nil })
+        if probePending[generation]?.isEmpty == true { commitProbeRound(category, generation: generation) }
+        pumpProbes()
+        return generation
+    }
+
+    /// 作废一个分类当前的一轮：排队的不再派发，在途的取消（经 runOnce 停止查询），等它的调用方放行。
+    /// 取消不算失败：作废后的结果在写回前就被丢掉。
+    private func invalidateProbes(_ category: HealthCategory) {
+        guard let old = probeGenerations.removeValue(forKey: category) else { return }
+        probeQueue.removeAll { $0.generation == old }
+        for (_, running) in probeRunning where running.job.generation == old {
+            running.task.cancel()
+        }
+        probePartial[category] = nil
+        probePending[old] = nil
+        resumeProbeWaiters(old)
+    }
+
+    /// 在共用的有界窗口里派发排队的探测。派发前核对代次，过时的直接丢掉。
+    /// 已取消、还没收尾的探测仍占着窗口，所以同时在途的查询不会超过上限。
+    private func pumpProbes() {
+        while probeRunning.count < HealthKitManager.maxConcurrentQueries, !probeQueue.isEmpty {
+            let job = probeQueue.removeFirst()
+            guard probeGenerations[job.category] == job.generation else { continue }
+            let health = self.health
+            let metric = job.metric
+            // 查询在主线程外启动；收尾回到主线程核对代次。
+            let task = Task.detached { [weak self] in
+                let result = await health.probeLatest(metric)
+                let cancelled = Task.isCancelled
+                await self?.finishProbe(job, result: result, cancelled: cancelled)
+            }
+            probeRunning[job.id] = (job, task)
+        }
+    }
+
+    private func finishProbe(_ job: ProbeJob, result: HealthKitManager.LatestProbe, cancelled: Bool) {
+        probeRunning[job.id] = nil
+        defer { pumpProbes() }
+        // 写回前再核对一次：被取消或已不是当前一轮的结果都丢掉（取消不记成「未能读取」）。
+        guard !cancelled, probeGenerations[job.category] == job.generation,
+              probePending[job.generation]?.remove(job.metric) != nil else { return }
+        probePartial[job.category, default: [:]][job.metric] = result
+        if probePending[job.generation]?.isEmpty == true {
+            commitProbeRound(job.category, generation: job.generation)
+        }
+    }
+
+    /// 一个分类的结果全部返回：一起写回并标为已结束。
+    private func commitProbeRound(_ category: HealthCategory, generation: UUID) {
+        guard probeGenerations[category] == generation else { return }
+        for (metric, result) in probePartial[category] ?? [:] { probeResults[metric] = result }
+        probePartial[category] = nil
+        probePending[generation] = nil
+        probeStates[category] = .finished
+        resumeProbeWaiters(generation)
+    }
+
+    /// 等某一轮结束或被作废。已经结束或作废时立即返回。
+    private func waitForProbeRound(_ generation: UUID, category: HealthCategory) async {
+        guard probeGenerations[category] == generation, probePending[generation] != nil else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            probeWaiters[generation, default: []].append(continuation)
+        }
+    }
+
+    private func resumeProbeWaiters(_ generation: UUID) {
+        for waiter in probeWaiters.removeValue(forKey: generation) ?? [] { waiter.resume() }
     }
 
     // MARK: 导出入口
