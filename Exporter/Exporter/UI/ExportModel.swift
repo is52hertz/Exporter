@@ -1411,7 +1411,8 @@ final class ExportModel {
             var fileKept = false
             if let outcome {
                 let date = Date()
-                settings.lastSendAttempt = SendAttempt(date: date, origin: .manual, outcome: outcome)
+                settings.lastSendAttempt = SendAttempt(date: date, origin: .manual, outcome: outcome,
+                                                       reason: SendAttempt.Reason(sendError: error))
                 // 真的发起过 POST 且没有成功：保留文件、提供重新打开的入口，不自动重发。预览关闭了也照样保留。
                 // 记下当时配置的主机和实际最后尝试的是哪一处；之前的未确认记录合并保留。
                 fileKept = keepForRecovery(recovery,

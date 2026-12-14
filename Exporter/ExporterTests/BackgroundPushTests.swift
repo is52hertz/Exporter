@@ -261,6 +261,83 @@ struct BackgroundPushTests {
         fixture.expectProgress(advanced: false, receipt: nil)
     }
 
+    /// 后台推送：主地址证书 / TLS 失败（有「未建立连接」证据）时不改发已保存的备用地址，
+    /// 按既有失败路径记录（首页发送记录、进度不前移、未确认通知计数）。
+    @Test(arguments: primaryTLSFailureCodes)
+    func certificateFailureOnPrimaryNeverReachesBackup(_ code: URLError.Code) async throws {
+        let fixture = try Fixture()
+        fixture.useSavedSettings()
+        let evidence = POSTAttemptSummary(metricsReports: [.init(transactions: [.init(fetchType: .networkLoad)])])
+        fixture.primaryPOSTOutcome = .failure(URLError(code), evidence)
+        let startedAt = Date()
+
+        await fixture.notify()?.value
+
+        #expect(fixture.postHosts == ["example.test"], "备用主机不能收到任何请求")
+        #expect(fixture.events == ["fetch", "attempt", "report", "complete"])
+        #expect(fixture.notices == [.notConfirmed])
+        fixture.expectProgress(advanced: false, receipt: nil)
+        for settings in [fixture.settings, try fixture.restartSettings()] {
+            let attempt = try #require(settings.lastSendAttempt)
+            #expect(attempt.origin == .background)
+            #expect(attempt.outcome == .failure(httpStatus: nil))
+            #expect(attempt.reason == .secureConnection, "首页能看出证书原因，重启后仍在")
+            #expect(startedAt <= attempt.date && attempt.date <= Date())
+        }
+    }
+
+    /// 没有「未建立连接」证据的证书失败：记为未确认（不丢），带证书原因；不改发、不推进。
+    @Test(arguments: primaryTLSFailureCodes)
+    func unprovenCertificateFailureIsUnconfirmedWithReason(_ code: URLError.Code) async throws {
+        let fixture = try Fixture()
+        fixture.useSavedSettings()
+        fixture.primaryPOSTOutcome = .failure(URLError(code), .init())
+
+        await fixture.notify()?.value
+
+        #expect(fixture.postHosts == ["example.test"])
+        #expect(fixture.notices == [.notConfirmed])
+        fixture.expectProgress(advanced: false, receipt: nil)
+        for settings in [fixture.settings, try fixture.restartSettings()] {
+            let attempt = try #require(settings.lastSendAttempt)
+            #expect(attempt.outcome == .deliveryUnconfirmed)
+            #expect(attempt.reason == .secureConnection)
+        }
+    }
+
+    /// 已开始 TLS 握手后超时（单笔、或多笔中任一笔）：不改发备用地址，后台进度不推进。
+    @Test(arguments: [false, true])
+    func handshakeStartedTimeoutNeverReachesBackup(multipleTransactions: Bool) async throws {
+        let fixture = try Fixture()
+        fixture.useSavedSettings()
+        let started = POSTAttemptSummary.Transaction(fetchType: .networkLoad, startedSecureConnection: true)
+        let transactions: [POSTAttemptSummary.Transaction] = multipleTransactions
+            ? [POSTAttemptSummary.Transaction(fetchType: .networkLoad), started] : [started]
+        fixture.primaryPOSTOutcome = .failure(URLError(.timedOut), .init(metricsReports: [.init(transactions: transactions)]))
+
+        await fixture.notify()?.value
+
+        #expect(fixture.postHosts == ["example.test"], "备用主机不能收到任何请求")
+        #expect(fixture.notices == [.notConfirmed])
+        fixture.expectProgress(advanced: false, receipt: nil)
+        #expect(fixture.settings.lastSendAttempt?.outcome == .failure(httpStatus: nil))
+        #expect(fixture.settings.lastSendAttempt?.reason == nil)
+    }
+
+    @Test(arguments: preservedFallbackCodes)
+    func unreachablePrimaryStillFallsBackToBackup(_ code: URLError.Code) async throws {
+        let fixture = try Fixture()
+        fixture.useSavedSettings()
+        let evidence = POSTAttemptSummary(metricsReports: [.init(transactions: [.init(fetchType: .networkLoad)])])
+        fixture.primaryPOSTOutcome = .failure(URLError(code), evidence)
+
+        await fixture.notify()?.value
+
+        #expect(fixture.postHosts == ["example.test", "saved.example.test"])
+        #expect(fixture.notices == [.success(sampleCount: 1, destination: .backup)])
+        fixture.expectProgress(advanced: true, receipt: .init(destination: .backup, host: "saved.example.test"))
+    }
+
     // MARK: 分页、整轮期限、读取状态
 
     @Test func secondPageFailureResumesFromSecondPageWithoutResendingFirst() async throws {
@@ -943,6 +1020,16 @@ struct BackgroundPushTests {
         let split = SendAttempt(date: Date(timeIntervalSince1970: 5), origin: .background,
                                 outcome: .splitSuccess(primaryCount: 5000, backupCount: 2))
         #expect(try JSONDecoder().decode(SendAttempt.self, from: JSONEncoder().encode(split)) == split)
+        #expect(decoded.reason == nil, "旧存档没有原因字段")
+        let withReason = SendAttempt(date: Date(timeIntervalSince1970: 6), origin: .background,
+                                     outcome: .deliveryUnconfirmed, reason: .secureConnection)
+        let encoded = try JSONEncoder().encode(withReason)
+        #expect(try JSONDecoder().decode(SendAttempt.self, from: encoded) == withReason)
+        let text = String(decoding: encoded, as: UTF8.self)
+        #expect(!text.contains("http") && !text.contains("Bearer"), "只存固定类别")
+        let future = Data(text.replacingOccurrences(of: "secureConnection", with: "futureReason").utf8)
+        let tolerant = try JSONDecoder().decode(SendAttempt.self, from: future)
+        #expect(tolerant.reason == nil && tolerant.outcome == .deliveryUnconfirmed, "未知原因不让整条记录读不出")
         #expect(SendAttempt.Outcome.delivered(primaryCount: 0, backupCount: 0) == nil)
         #expect(SendAttempt.Outcome.delivered(primaryCount: 3, backupCount: 0) == .success(sampleCount: 3, destination: .primary))
     }

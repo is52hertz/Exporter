@@ -295,7 +295,8 @@ final class BackgroundPush {
             } catch {
                 guard isCurrent(config, round), !isCancellation(error) else { break }
                 if let outcome = SendAttempt.Outcome(sendError: error) {
-                    recordAttempt(SendAttempt(date: Date(), origin: .background, outcome: outcome))
+                    recordAttempt(SendAttempt(date: Date(), origin: .background, outcome: outcome,
+                                              reason: SendAttempt.Reason(sendError: error)))
                 }
                 logger.error("Background push delivery was not confirmed; anchors were not advanced.")
                 notice = .notConfirmed

@@ -34,7 +34,7 @@ struct SettingsDraftTests {
             #expect(settings.backgroundPushEnabled(applying: draft))
             draft.backgroundNotificationMode = .all
             draft.largeExportThresholdDays = 9
-            draft.includeUUID = true
+            draft.includeUUID = false
             draft.connection.authorizationHeader = "Bearer discarded-test-value"
             // 暂存期间不写入、不触发后台重新配置。
             #expect(!settings.backgroundPushEnabled)
@@ -46,7 +46,7 @@ struct SettingsDraftTests {
             #expect(!settings.backgroundPushEnabled)
             #expect(settings.backgroundNotificationMode == .off)
             #expect(settings.largeExportThresholdDays == 3)
-            #expect(!settings.includeUUID)
+            #expect(settings.includeUUID, "UUID 默认开，丢弃的草稿不能把它关掉")
             #expect(settings.endpointDraft == Self.saved)
 
             // 重启后仍未开启，后台不注册推送。
@@ -71,7 +71,7 @@ struct SettingsDraftTests {
             #expect(settings.backgroundPushEnabled(applying: draft))
             draft.backgroundNotificationMode = .failures
             draft.largeExportThresholdDays = 9
-            draft.includeUUID = true
+            draft.includeUUID = false
             #expect(!settings.backgroundPushEnabled)
             #expect(!reconfigured.changed)
 
@@ -80,13 +80,13 @@ struct SettingsDraftTests {
             #expect(settings.backgroundPushEnabled)
             #expect(settings.endpointDraft == Self.saved)
             #expect(delivery.currentConfiguration()?.endpoint == "https://saved.test/hook")
-            #expect(delivery.currentConfiguration()?.includeUUID == true)
+            #expect(delivery.currentConfiguration()?.includeUUID == false)
 
             let relaunched = AppSettings(defaults: defaults)
             #expect(relaunched.backgroundPushEnabled)
             #expect(relaunched.backgroundNotificationMode == .failures)
             #expect(relaunched.largeExportThresholdDays == 9)
-            #expect(relaunched.includeUUID)
+            #expect(!relaunched.includeUUID, "点「完成」存下的关闭在重启后保留")
         }
     }
 

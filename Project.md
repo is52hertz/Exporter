@@ -126,7 +126,7 @@ ExporterTests/                 单测（Swift Testing），查询走注入的假
   - `medicationDoseEvent`：value=记录状态（taken/skipped/…），+`concept`/`dose`/`doseUnit`
 - 省略约定：对象可选键缺省不写；row 单元格仅在附加列缺测时为 `null`（定宽行）。
 - `profile`：个人特征（characteristics），无任何已授权项时整体省略。
-- 设置「样本包含 UUID」开启时，`columns` 末尾追加 `"uuid"`（接收端精确去重用；默认关）。
+- 设置「样本包含 UUID」开启时，`columns` 末尾追加 `"uuid"`（接收端精确去重用；**默认开**：没有存储值时为开，旧版本存下的关在升级后一次性改为开，之后存的开或关原样保留，见 §6）。
 - metrics 按 `HealthMetric.registered` 顺序、组内按 start 升序；开始时间相同的样本先按目录顺序、再按样本 UUID 排（关闭 UUID 输出也在内部这样排），同一批输入或同一页内行序和来源下标稳定，不承诺后台跨页全局有序。单测锁定。
 - 历史：v1（逐条对象数组）→ v2（分组紧凑行，commit `3db83a4`）→ v3（全量目录 + profile + extraColumns）。无线上接收端兼容包袱。
 
@@ -147,7 +147,7 @@ ExporterTests/                 单测（Swift Testing），查询走注入的假
 6. **大导出确认弹层**：导出跨度 > 阈值（`largeExportThresholdDays`，默认 3 天，设置里可配）时，弹自定义弹层（非系统 alert，因 alert 文案弹出后不可更新）：先显示「估算中…」，有上限的计数查询返回后异步填入「约 N 条样本」（某项数到上限时显示「至少 N 条样本」，见 §6「估算有上限」）；按钮 **继续全部 / 仅最近 N 天 / 取消**。增量模式的跨度按**所选指标里最旧的进度时间**估算（`AnchorStore` 保存 anchor 时同时记下该指标的读取时间）。进度三态：没有可用 anchor（从未保存或解档失败，读取从头开始）/ 旧版无时间（anchor 仍有效、读取只取其后新增，按「无法确定上次同步时间，本次增量可能较多」提示）/ 带时间。所选指标都没有可用 anchor 按全部历史提示；部分指标没有可用 anchor 时，先对这些指标各做一次 limit 1、开始时间升序的探测（同样受 12 项窗口与取消约束），最早样本早于阈值或探测出错（除明确的授权未决 / 被拒外的任何查询错误，逐对象类型也一样，不沿用完整读取对逐对象类型的宽松跳过）就在完整读取前弹确认，空结果和明确未授权不提示；读后再检查一次作兜底（探测后补录的情况）。确认、「继续全部」与「仅最近」用同一批指标快照。读取 / 生成文件期间首页显示「取消」，取消后不写文件、不提交。本次所选指标全部被明确跳过（未授权）时，各模式都不生成文件、不报成功。
 
 ### 导出提速 + Schema v2（本轮）
-1. **Schema v2 紧凑格式**（见 §4）：`ExportDocument` 按指标分组 + columns/rows 单行紧凑行 + 来源索引表 + start/durationSec 时间编码；UUID 改为设置开关（默认关）。高频数据下文件体积约缩至 v1 的 1/4。
+1. **Schema v2 紧凑格式**（见 §4）：`ExportDocument` 按指标分组 + columns/rows 单行紧凑行 + 来源索引表 + start/durationSec 时间编码；UUID 改为设置开关（当时默认关，后改为默认开，见 §6）。高频数据下文件体积约缩至 v1 的 1/4。
 2. **自定义序列化器**：`JSONExporter` 弃用 JSONEncoder（`.prettyPrinted` 会把 row 数组每元素炸成一行，Codable 路径也慢），改为直接字符串构建（共享 `ISO8601DateFormatter`、`reserveCapacity`、整数值不带 `.0`）。
 3. **预览不再卡死**：根因是 `JSONPreviewView` 用单个 `Text` 渲染整个多 MB JSON 字符串，SwiftUI 超长 Text 布局在主线程。现改为：后台序列化 → 写导出文件（现为 `Application Support/Exports/HealthExport-<时间戳>.json`，见 §6「导出文件目录」；写成后删上一份，待恢复 / 上传中的除外）→ 截取前 64KB（按行边界）作预览片段；主线程只持有轻量摘要状态（文件 URL、字节数、各指标条数、数据范围），不再常驻 `samples`/`jsonString` 两份大数据。
 4. **分享/发送走文件**：`ShareLink(item: fileURL)` 分享 `.json` 文件（替代大字符串分享）；发送 API 时用 `uploadTask(with:fromFile:)` 直接从文件上传（`ExportFileSender.send(fileAt:)`），不把整份文件读进内存；路由、回退与证据判定和内存数据相同（后台推送仍用每页有上限的内存数据）。
@@ -172,6 +172,8 @@ ExporterTests/                 单测（Swift Testing），查询走注入的假
 - **「仅最近 N 天」语义**：走 `mode: .range`、`[now-N, now]` 局部读取，不推进 anchor、不更新 lastSyncDate，保持增量语义干净。
 - **授权状态不可知**：HealthKit 不暴露读权限具体状态、对拒绝读取静默返回空且不报错 → 无法区分「未授权」与「确实无数据」。因此探测只能正向确认（读到=有数据/已授权），UI 一律保守措辞。
 - **加载 ≠ 结束、查询出错不猜权限**（15）：每个分类的探测有「加载中 / 已结束」两态（`ExportModel.probeStates`），查询返回前不显示「无数据或未授权」；探测结果三态（`HealthKitManager.LatestProbe`：有日期 / 空或明确授权错误 / 其他错误 →「未能读取」）。每轮探测带代次标识，迟到的旧结果丢弃；所有待刷新的指标共用一个 12 项有界窗口，新一轮开始时旧一轮排队的不再派发、在途的经 `runOnce` 停止（停止不记成「未能读取」）。App 从后台回到前台（如去系统设置改了权限）时，在第一次挂起前一步完成：作废旧轮、清掉展开分类的旧日期并登记本轮加载中，其他已探测分类作废、再展开时重查；之后授权状态查询与探测互不等待，被更新一轮作废的旧轮既不能写回，也不会再开新一轮。读取时被跳过的指标（未授权，或逐对象类型的任何查询错误）在首页提示与预览摘要里都标「未能读取」，不说「未授权」。
+- **备用地址回退规则**（05）：只有主地址在接受任何请求字节之前就不可达（`timedOut`、`cannotConnectToHost`、`cannotFindHost`、`dnsLookupFailed`、`notConnectedToInternet`，`HTTPSender.isConnectError`），且传输证据证明没有请求到达主地址（`provesNeverConnected`），并且没有任何事务上报已开始 TLS 握手（`Transaction.startedSecureConnection`，来自 `secureConnectionStartDate`；只用于路由，不参与送达分类）时，才改发备用地址。已知边界（Teethe 决定保留超时改发）：若主地址在 TLS 握手中途卡住且 `URLSession` 返回的事务计时全为空（`secureConnectionStartDate == nil`），App 看到的是普通超时，仍会改发备用地址（包括局域网明文 HTTP 备用）。主地址或改发后的 HTTPS 备用地址遇到明确的 TLS / 证书错误（`secureConnectionFailed`、`serverCertificate*`、`clientCertificate*`，`HTTPSender.isTLSError`）**不改发**，没有最终 HTTP 状态时抛 `SenderError.secureConnectionFailed(destination:deliveryUnconfirmed:backupConfigured:)`：有证据时为失败，没有证据时仍为结果未确认（保留重复风险提示），按出错的是主地址还是备用地址（以及主地址是否配置备用地址）给出对应文案，避免备用证书出错时误导去查主地址。`SendAttempt.reason = .secureConnection`（可选字段，兼容旧存档，未知值按无原因处理；只存类别，不存地址、系统错误文本或凭据）让手动弹窗和首页「上次发送」都能看出证书原因；通知策略不变。备用地址 http 仅限局域网 IP 与 `.local`、拒绝重定向、结果不确定不切换，手动与后台一致。
+- **样本 UUID 默认开**（12）：`AppSettings.includeUUID` 在 `settings.includeUUID` 没有存储值时取 `AppSettings.includeUUIDDefault`（true），启动读取时不回写。一次性迁移 `AppSettings.migrateIncludeUUIDIfNeeded`（标记 `settings.includeUUIDMigration.v1`）在 `AppSettings.init` 最先执行（前台和后台启动都先构造设置，早于任何导出 / 后台推送读取）：没有标记时，存的是关就改为开，然后写标记（没有存储值或已是开时只写标记）；先写值后写标记，中途退出会重做，结果相同。真的从关改开时，同时清掉后台连续失败计数并丢弃通知展示版本（构造时重新生成），与平时改 UUID 一样作废旧配置的通知状态；之后的普通启动不再清。有标记后不再迁移，用户之后关掉会一直保持关，以后升级也不变。开关保留，可随时关闭。
 - **钥匙串保存地址与鉴权**（02）：主/备用地址与 Authorization 头作为一条记录存钥匙串（见 §3 `EndpointRecordStore`），读不出时停止发送，不退回无鉴权或旧地址。
 - **后台增量推送**（第一、二批）：默认关闭；设置页里打开开关后只有点「完成」才生效，点「取消」或下滑关闭不会开启，关闭立即生效。只推送所选的常规样本（逐对象授权类型除外）。`HKObserverQuery` + 后台投递唤醒后，每页最多 5000 条（`HealthKitManager.backgroundPageSize`），整轮从观察回调起 25 秒内收尾（`BackgroundPush.roundDeadline`）。后台进度与手动导出进度分开保存（`backgroundAnchor` 前缀），一页收到完整成功响应后才提交该页进度；读不出健康数据时进度保留、之后重试，首页单独显示后台读取状态。可选本机通知（默认关闭；连续两批未确认送达时提醒，可选成功也提醒），不显示具体地址；同一 identifier 的撤回 / 添加经 `NoticeLane` 按顺序执行。
 - **首次增量 = 全部历史**：用户选择**不加硬上限**，靠确认弹层告知；`fetch(maxLookback:)` 留参数活口，本轮未接 UI。

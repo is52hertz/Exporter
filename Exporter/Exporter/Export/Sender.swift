@@ -56,6 +56,11 @@ nonisolated enum SenderError: LocalizedError {
     case embeddedCredentials
     case invalidBackupEndpoint
     case unconfirmedDelivery
+    /// TLS 握手或证书失败，没有最终 HTTP 状态。只带固定原因，不带系统错误文本或地址。
+    /// destination：出错的是主地址还是改发后的备用地址，避免备用证书出错时误导去查主地址。
+    /// deliveryUnconfirmed：没有「未建立连接」的证据时仍按结果未确认处理（接收端可能已收到，再发可能重复）。
+    /// backupConfigured：主地址出错时是否配置了备用地址，用于决定提示里是否注明「没有改发备用地址」。
+    case secureConnectionFailed(destination: SendReceipt.Destination, deliveryUnconfirmed: Bool, backupConfigured: Bool)
     case interruptedSuccessResponse(Int)
     /// 只带状态码：响应体可能回显查询参数、短凭据、路径或健康数据片段，过滤无法保证安全，一律不保留、不显示。
     case httpStatus(Int)
@@ -74,6 +79,18 @@ nonisolated enum SenderError: LocalizedError {
             return "备用地址无效。请使用 https://；http:// 只能用于局域网地址。"
         case .unconfirmedDelivery:
             return "发送结果未确认。接收端可能已经收到数据，请确认后再决定是否重发。"
+        case .secureConnectionFailed(destination: .primary, deliveryUnconfirmed: false, backupConfigured: true):
+            return "与主地址的安全连接或证书出错，数据未发送，也没有改发备用地址。请检查主地址的服务器证书。"
+        case .secureConnectionFailed(destination: .primary, deliveryUnconfirmed: false, backupConfigured: false):
+            return "与主地址的安全连接或证书出错，数据未发送。请检查主地址的服务器证书。"
+        case .secureConnectionFailed(destination: .primary, deliveryUnconfirmed: true, backupConfigured: true):
+            return "与主地址的安全连接或证书出错，没有改发备用地址。发送结果未确认，接收端可能已经收到数据，请确认后再决定是否重发。"
+        case .secureConnectionFailed(destination: .primary, deliveryUnconfirmed: true, backupConfigured: false):
+            return "与主地址的安全连接或证书出错。发送结果未确认，接收端可能已经收到数据，请确认后再决定是否重发。"
+        case .secureConnectionFailed(destination: .backup, deliveryUnconfirmed: false, _):
+            return "主地址连不上，改发备用地址时安全连接或证书出错，数据未发送。请检查备用地址的服务器证书。"
+        case .secureConnectionFailed(destination: .backup, deliveryUnconfirmed: true, _):
+            return "主地址连不上，改发备用地址时安全连接或证书出错。发送结果未确认，备用接收端可能已经收到数据，请确认后再决定是否重发。"
         case .interruptedSuccessResponse(let code):
             return "服务器返回 \(code)，但响应未接收完整。请在接收端确认后再决定是否重发。"
         case .httpStatus(let code):
@@ -257,7 +274,9 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
         let primaryOutcome = await attempt(request(for: primary, body: body, shortIdleTimeout: backupURL != nil), body, session)
         if let backupURL, !Task.isCancelled,
            case .failure(let error, let evidence) = primaryOutcome,
-           evidence.provesNeverConnected, Self.isConnectError(error) {
+           evidence.provesNeverConnected, !evidence.startedSecureConnection, Self.isConnectError(error) {
+            // 只在路由这里看「已开始 TLS 握手」：主地址已接受连接并进入握手，之后的超时不算「主地址不可达」，
+            // 不改发备用地址。送达分类（finish）不受影响。
             let backupSession: URLSession
             if backupURL.scheme?.lowercased() == "http" {
                 backupSession = session === Self.backgroundSession
@@ -268,9 +287,9 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
             try Task.checkCancellation()
             attemptObserver?(.backup)
             let backupOutcome = await attempt(request(for: backupURL, body: body), body, backupSession)
-            return try Self.finish(backupOutcome, at: backupURL, destination: .backup)
+            return try Self.finish(backupOutcome, at: backupURL, destination: .backup, backupConfigured: false)
         }
-        return try Self.finish(primaryOutcome, at: primary, destination: .primary)
+        return try Self.finish(primaryOutcome, at: primary, destination: .primary, backupConfigured: backupURL != nil)
     }
 
     private func request(for url: URL, body: UploadBody, shortIdleTimeout: Bool = false) -> URLRequest {
@@ -319,7 +338,8 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
         }
     }
 
-    private static func finish(_ outcome: POSTOutcome, at url: URL, destination: SendReceipt.Destination) throws -> SendReceipt {
+    private static func finish(_ outcome: POSTOutcome, at url: URL, destination: SendReceipt.Destination,
+                               backupConfigured: Bool) throws -> SendReceipt {
         switch outcome {
         case .notStarted:
             throw CancellationError()
@@ -338,19 +358,40 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
             let code = (error as? URLError)?.code
             if evidence.provesNeverConnected {
                 if Task.isCancelled || error is CancellationError || code == .cancelled { throw CancellationError() }
+                // 证书 / TLS 失败带固定原因报给用户，不是改发备用地址的理由。
+                if Self.isTLSError(error) {
+                    throw SenderError.secureConnectionFailed(destination: destination, deliveryUnconfirmed: false,
+                                                             backupConfigured: backupConfigured)
+                }
                 if Self.isConnectError(error) { throw error }
             }
             // ATS is a local platform policy denial, not a connection failure or a retry reason.
             if code == .appTransportSecurityRequiresSecureConnection && !evidence.observedHTTP { throw error }
+            // 没有证据：仍是结果未确认（保留重复风险提示），同时带上安全连接 / 证书错误的原因。
+            if Self.isTLSError(error) {
+                throw SenderError.secureConnectionFailed(destination: destination, deliveryUnconfirmed: true,
+                                                         backupConfigured: backupConfigured)
+            }
             throw SenderError.unconfirmedDelivery
         }
     }
 
+    /// 可以改发备用地址的错误：主地址在接受任何请求字节之前就不可达（还须有「未建立连接」的传输证据）。
+    /// 证书 / TLS 失败不在其中：主地址可达但身份未通过验证，改发备用会绕过这次验证失败。
     private static func isConnectError(_ error: Error) -> Bool {
         switch (error as? URLError)?.code {
-        case .timedOut, .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .notConnectedToInternet,
-             .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
-             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid:
+        case .timedOut, .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .notConnectedToInternet:
+            return true
+        default: return false
+        }
+    }
+
+    /// 主地址的 TLS 握手或证书失败：报给用户，不改发备用地址。
+    private static func isTLSError(_ error: Error) -> Bool {
+        switch (error as? URLError)?.code {
+        case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid,
+             .clientCertificateRejected, .clientCertificateRequired:
             return true
         default: return false
         }
@@ -370,6 +411,8 @@ nonisolated struct POSTAttemptSummary: Sendable {
         var fetchType: URLSessionTaskMetrics.ResourceFetchType = .unknown
         var reusedConnection = false
         var completedConnection = false
+        /// 已开始 TLS 握手（secureConnectionStartDate 有值），不论握手是否完成。
+        var startedSecureConnection = false
         var httpTiming = false
         var requestHeaderBytes: Int64 = 0
         var requestBodyBytes: Int64 = 0
@@ -398,6 +441,11 @@ nonisolated struct POSTAttemptSummary: Sendable {
     fileprivate var observedHTTP: Bool {
         receivedResponseCallback || sentBodyProgress || taskHadResponse || taskBytesSent != 0 || taskBytesReceived != 0
             || metricsReports.contains { $0.redirectCount != 0 || $0.transactions.contains(where: \.observedHTTP) }
+    }
+
+    /// 任一事务已开始 TLS 握手：只用于路由（不改发备用地址），不参与送达判断。
+    fileprivate var startedSecureConnection: Bool {
+        metricsReports.contains { $0.transactions.contains(where: \.startedSecureConnection) }
     }
 
     fileprivate var finalHTTPStatus: Int? {
@@ -606,6 +654,7 @@ nonisolated final class NoRedirectDelegate: NSObject, URLSessionDataDelegate, Se
                 fetchType: transaction.resourceFetchType,
                 reusedConnection: transaction.isReusedConnection,
                 completedConnection: transaction.connectEndDate != nil || transaction.secureConnectionEndDate != nil,
+                startedSecureConnection: transaction.secureConnectionStartDate != nil,
                 httpTiming: transaction.requestStartDate != nil || transaction.requestEndDate != nil
                     || transaction.responseStartDate != nil || transaction.responseEndDate != nil,
                 requestHeaderBytes: transaction.countOfRequestHeaderBytesSent,

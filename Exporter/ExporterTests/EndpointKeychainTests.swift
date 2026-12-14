@@ -230,7 +230,7 @@ struct EndpointKeychainTests {
             editor.draft.connection = Self.draft
             editor.draft.connection.authorizationHeader = "Bearer replacement-token"
             editor.draft.largeExportThresholdDays = 9
-            editor.draft.includeUUID = true
+            editor.draft.includeUUID = false
             editor.setBackgroundPush(true)
             #expect(editor.pushEnabled)
             #expect(editor.canSave)
@@ -241,7 +241,7 @@ struct EndpointKeychainTests {
             #expect(!settings.backgroundPushEnabled)
             #expect(settings.endpointDraft == savedDraft)
             #expect(settings.largeExportThresholdDays == 3)
-            #expect(!settings.includeUUID)
+            #expect(settings.includeUUID, "保存失败时保持默认开")
             #expect(store.records == savedRecords)
 
             let relaunched = AppSettings(defaults: defaults, endpointStore: store)
@@ -253,7 +253,7 @@ struct EndpointKeychainTests {
             #expect(await editor.save())
             #expect(!settings.endpointSaveFailed)
             #expect(settings.backgroundPushEnabled)
-            #expect(settings.largeExportThresholdDays == 9 && settings.includeUUID)
+            #expect(settings.largeExportThresholdDays == 9 && !settings.includeUUID)
             #expect(store.storedFields?["authorizationHeader"] == "Bearer replacement-token")
             #expect(AppSettings(defaults: defaults, endpointStore: store).backgroundPushEnabled)
         }

@@ -6,8 +6,7 @@ import os
 
 @MainActor
 struct SenderFallbackTests {
-    @Test(arguments: [URLError.Code.timedOut, .cannotConnectToHost, .cannotFindHost,
-                      .dnsLookupFailed, .serverCertificateUntrusted, .notConnectedToInternet])
+    @Test(arguments: preservedFallbackCodes)
     func provenPrimaryConnectionFailureSendsToBackupOnce(_ code: URLError.Code) async throws {
         let fixture = Fixture(primaryFailure: code, summary: Self.preHTTP)
         let receipt = try await fixture.send()
@@ -24,6 +23,122 @@ struct SenderFallbackTests {
         let backup = try #require(fixture.calls.last)
         let backupURL = try #require(backup.request.url)
         #expect(backup.request.timeoutInterval == URLRequest(url: backupURL).timeoutInterval)
+    }
+
+    /// 主地址证书 / TLS 失败：即使有「未建立连接」的证据、备用地址有效，也只尝试主地址一次，带固定原因报为失败。
+    @Test(arguments: primaryTLSFailureCodes, ["", "https://backup.test/hook", "http://192.168.1.9/hook", "http://mac-mini.local/hook"])
+    func primaryTLSFailureNeverSendsToBackup(_ code: URLError.Code, backupEndpoint: String) async {
+        let fixture = Fixture(backupEndpoint: backupEndpoint, primaryFailure: code, summary: Self.preHTTP)
+        do {
+            _ = try await fixture.send()
+            Issue.record("A certificate failure on the primary must fail, not switch")
+        } catch {
+            Self.expectSecureConnectionFailure(error, unconfirmed: false, backupConfigured: !backupEndpoint.isEmpty)
+        }
+        #expect(fixture.hosts == ["primary.test"], "备用主机不能收到任何请求")
+    }
+
+    /// 文件上传（手动发送）走同一条规则。
+    @Test(arguments: primaryTLSFailureCodes)
+    func primaryTLSFailureNeverSendsFileToBackup(_ code: URLError.Code) async throws {
+        let fixture = Fixture(primaryFailure: code, summary: Self.preHTTP)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("tls-\(UUID().uuidString).json")
+        try Fixture.payload.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let summary = Self.preHTTP
+        do {
+            _ = try await fixture.sender.send(fileAt: file) { request, _, session in
+                fixture.record(request, session)
+                return request.url?.host == "primary.test"
+                    ? .failure(URLError(code), summary) : Fixture.response(204, request: request)
+            }
+            Issue.record("A certificate failure on the primary must fail, not switch")
+        } catch {
+            Self.expectSecureConnectionFailure(error, unconfirmed: false, backupConfigured: true)
+        }
+        #expect(fixture.hosts == ["primary.test"])
+    }
+
+    /// 没有「未建立连接」证据（没有统计、连接已完成、已有请求字节）的证书失败：仍是结果未确认，带上原因，不改发。
+    @Test(arguments: primaryTLSFailureCodes, ["", "https://backup.test/hook"])
+    func unprovenTLSFailureStaysUnconfirmedWithReason(_ code: URLError.Code, backupEndpoint: String) async {
+        let summaries: [POSTAttemptSummary] = [
+            POSTAttemptSummary(),
+            Self.metrics([.init(fetchType: .networkLoad, completedConnection: true)]),
+            Self.metrics([.init(fetchType: .networkLoad, completedConnection: true, requestHeaderBytes: 12)])
+        ]
+        for summary in summaries {
+            let fixture = Fixture(backupEndpoint: backupEndpoint, primaryFailure: code, summary: summary)
+            do {
+                _ = try await fixture.send()
+                Issue.record("Expected an unconfirmed secure-connection failure")
+            } catch {
+                Self.expectSecureConnectionFailure(error, unconfirmed: true, backupConfigured: !backupEndpoint.isEmpty)
+                #expect(SendAttempt.Outcome(sendError: error) == .deliveryUnconfirmed, "未确认不能丢")
+                #expect(SendAttempt.Reason(sendError: error) == .secureConnection)
+            }
+            #expect(fixture.hosts == ["primary.test"])
+        }
+    }
+
+    /// 有最终 HTTP 状态时照旧按状态处理，不带证书原因。
+    @Test(arguments: primaryTLSFailureCodes)
+    func finalHTTPStatusStillWinsOverTLSError(_ code: URLError.Code) async throws {
+        for (status, interrupted) in [(503, false), (201, true)] {
+            let fixture = Fixture(primaryFailure: code, summary: Self.metrics([try Self.transaction(responseStatus: status)]))
+            do {
+                _ = try await fixture.send()
+                Issue.record("Expected the final HTTP status")
+            } catch SenderError.httpStatus(let actual) {
+                #expect(!interrupted && actual == status)
+            } catch SenderError.interruptedSuccessResponse(let actual) {
+                #expect(interrupted && actual == status)
+            } catch {
+                Issue.record("Unexpected error: \(error)")
+            }
+            #expect(fixture.hosts == ["primary.test"])
+        }
+    }
+
+    /// 已开始 TLS 握手后的超时（单笔或多笔中任一笔）：主地址已接受连接，不改发备用地址；
+    /// 送达分类不变（有「未建立连接」证据时仍报原超时错误）。
+    @Test(arguments: preservedFallbackCodes, ["https://backup.test/hook", "http://192.168.1.9/hook"])
+    func handshakeStartedThenFailedNeverSendsToBackup(_ code: URLError.Code, backupEndpoint: String) async {
+        let started = POSTAttemptSummary.Transaction(fetchType: .networkLoad, startedSecureConnection: true)
+        for transactions in [[started], [Self.preconnect, started], [started, Self.preconnect]] {
+            let fixture = Fixture(backupEndpoint: backupEndpoint, primaryFailure: code, summary: Self.metrics(transactions))
+            do {
+                _ = try await fixture.send()
+                Issue.record("A failure after the TLS handshake started must not switch")
+            } catch {
+                #expect((error as? URLError)?.code == code)
+            }
+            #expect(fixture.hosts == ["primary.test"], "备用主机不能收到任何请求")
+        }
+    }
+
+    /// 握手前（没有开始 TLS）的纯连接超时仍改发备用地址。
+    @Test func purePreconnectTimeoutStillFallsBack() async throws {
+        let fixture = Fixture(primaryFailure: .timedOut,
+                              summary: Self.metrics([.init(fetchType: .networkLoad, startedSecureConnection: false)]))
+        #expect(try await fixture.send() == SendReceipt(destination: .backup, host: "backup.test"))
+        #expect(fixture.hosts == ["primary.test", "backup.test"])
+    }
+
+    private static func expectSecureConnectionFailure(_ error: Error, destination: SendReceipt.Destination = .primary,
+                                                      unconfirmed: Bool, backupConfigured: Bool,
+                                                      sourceLocation: SourceLocation = #_sourceLocation) {
+        guard case SenderError.secureConnectionFailed(let actualDestination, let actualUnconfirmed, let actualBackup) = error else {
+            Issue.record("Expected secureConnectionFailed, got \(error)", sourceLocation: sourceLocation)
+            return
+        }
+        #expect(actualDestination == destination, sourceLocation: sourceLocation)
+        #expect(actualUnconfirmed == unconfirmed, sourceLocation: sourceLocation)
+        #expect(actualBackup == backupConfigured, sourceLocation: sourceLocation)
+        #expect(error.localizedDescription.contains("没有改发备用地址") == (destination == .primary && backupConfigured),
+                sourceLocation: sourceLocation)
+        #expect(!error.localizedDescription.contains("primary.test"), "文案不带地址", sourceLocation: sourceLocation)
+        #expect(!error.localizedDescription.contains("Bearer"), "文案不带凭据", sourceLocation: sourceLocation)
     }
 
     @Test func primaryKeepsItsProxyAndHTTPBackupUsesSeparateDirectSession() async throws {
@@ -106,7 +221,7 @@ struct SenderFallbackTests {
     }
 
     @Test(arguments: [URLError.Code.timedOut, .networkConnectionLost, .cancelled, .cannotConnectToHost,
-                      .dnsLookupFailed, .serverCertificateUntrusted],
+                      .dnsLookupFailed],
           ["", "https://backup.test/hook"])
     func missingMetricsFailsClosed(_ code: URLError.Code, backupEndpoint: String) async {
         let fixture = Fixture(backupEndpoint: backupEndpoint, primaryFailure: code)
