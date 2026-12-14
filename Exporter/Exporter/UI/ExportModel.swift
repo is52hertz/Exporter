@@ -32,6 +32,10 @@ final class ExportModel {
     var dataEnd: Date?
 
     var isWorking = false
+    /// 正在读取 / 生成文件（可取消）。发送时 isWorking 也为真，但不显示取消读取。
+    private(set) var isReading = false
+    private var readTask: Task<Void, Never>?
+    private var readID: UUID?
     var statusMessage: String?
     var errorMessage: String?
     var showPreview = false {
@@ -79,7 +83,10 @@ final class ExportModel {
     // 大导出确认弹层（非 nil 即显示）
     var confirm: LargeExportConfirm?
 
+    /// 确认弹层背后的估算读取（任务链上的一环）。
     private var fetchTask: Task<Void, Never>?
+    /// 当前估算的标识：只有仍是当前估算的结果才写回弹层，迟到结果不会覆盖新结果。
+    private var estimateID: UUID?
     private var pendingOutcome: HealthKitManager.FetchOutcome?
 
     /// 大导出确认状态。estimatedCount 为 nil 表示仍在估算。
@@ -252,6 +259,8 @@ final class ExportModel {
     }
 
     private(set) var confirmSnapshot: ExportSnapshot?
+    /// 确认弹层对应的指标快照：估算、「继续全部」与「仅最近」都用这一批。
+    private var confirmMetrics: [HealthMetric]?
 
     /// 「仅最近 N 天」的快照：模式改为 range、起止为最近 N 天，文件里标注的范围与实际查询一致。
     static func recentSnapshot(from snap: ExportSnapshot, now: Date) -> ExportSnapshot {
@@ -278,74 +287,209 @@ final class ExportModel {
         }
         clearManualSendFeedback()
         errorMessage = nil
-        let threshold = TimeInterval(settings.largeExportThresholdDays) * 86_400
-        let span = exportSpanSeconds()           // nil = 全部历史
-        let exceeds = (span == nil) || (span! > threshold)
-        if exceeds {
-            presentConfirm()
-        } else {
-            runExport(mode: settings.mode, start: rangeStartIfNeeded, end: rangeEndIfNeeded,
-                      isFullIncremental: settings.mode == .incremental)
+        // 上一次的结果提示不留到这一次（失败时不能还显示上次的「读取到 N 条」）。
+        statusMessage = nil
+        let snap = makeSnapshot()
+        let metrics = selectedMetricsInOrder
+        let progress = snap.mode == .incremental ? health.progress(for: metrics) : [:]
+        switch Self.exportPlan(snapshot: snap, metrics: metrics, progress: progress, now: Date()) {
+        case .confirm(let spanText):
+            presentConfirm(snapshot: snap, metrics: metrics, spanText: spanText)
+        case .direct(let unprogressed):
+            runExport(snapshot: snap, metrics: metrics, unprogressed: unprogressed)
         }
     }
 
-    private var rangeStartIfNeeded: Date? { settings.mode == .range ? settings.rangeStart : nil }
-    private var rangeEndIfNeeded: Date? { settings.mode == .range ? settings.rangeEnd : nil }
+    /// 开始导出前的判断结果。
+    enum ExportPlan: Equatable {
+        /// 跨度超过阈值或无法确定：先弹确认。
+        case confirm(spanText: String)
+        /// 直接读取。unprogressed 是没有可用 anchor 的指标（新加、anchor 解档失败），读取会从头开始：
+        /// 读取前先探测它们最早一条样本，早于阈值或探测失败就先弹确认；
+        /// 读完后再检查一次（兜底），含早于阈值的数据时改为弹确认，不直接生成文件。
+        case direct(unprogressed: Set<HealthMetric>)
+    }
 
-    /// 估算导出跨度（秒）；nil 表示“全部历史”（无上界）。
-    private func exportSpanSeconds() -> TimeInterval? {
-        switch settings.mode {
+    /// 所选指标都没有可用 anchor 时的提示（读取会从头开始）。
+    static let noProgressText = "所选指标没有可用的同步进度，本次将导出全部历史数据，可能较多。"
+
+    /// 按快照决定是否先弹大导出确认。增量模式按所选指标里最旧的进度时间估算跨度；
+    /// 旧版本保存、没有时间的 anchor 仍然有效（读取只取其后新增），但时间未知，按中性说明提示；
+    /// 所选指标都没有可用 anchor 时按全部历史提示。internal：供单测。
+    static func exportPlan(snapshot: ExportSnapshot, metrics: [HealthMetric],
+                           progress: [HealthMetric: AnchorStore.Progress], now: Date) -> ExportPlan {
+        let threshold = TimeInterval(snapshot.thresholdDays) * 86_400
+        func days(_ span: TimeInterval) -> Int { max(1, Int((span / 86_400).rounded())) }
+        switch snapshot.mode {
         case .range:
-            return settings.rangeEnd.timeIntervalSince(settings.rangeStart)
+            let span = snapshot.rangeEnd.timeIntervalSince(snapshot.rangeStart)
+            return span > threshold
+                ? .confirm(spanText: "本次将导出指定时间段约 \(days(span)) 天的数据。")
+                : .direct(unprogressed: [])
         case .incremental:
-            guard let last = settings.lastSyncDate else { return nil }
-            return Date().timeIntervalSince(last)
+            var dated: [Date] = []
+            var undated: [HealthMetric] = []
+            var none: [HealthMetric] = []
+            for metric in metrics {
+                switch progress[metric] ?? .none {
+                case .dated(let date): dated.append(date)
+                case .undated: undated.append(metric)
+                case .none: none.append(metric)
+                }
+            }
+            guard !dated.isEmpty || !undated.isEmpty else { return .confirm(spanText: noProgressText) }
+            var parts: [String] = []
+            if let oldest = dated.min(), now.timeIntervalSince(oldest) > threshold {
+                parts.append("本次将导出自上次同步约 \(days(now.timeIntervalSince(oldest))) 天的数据。")
+            }
+            if !undated.isEmpty {
+                let who = undated.count == metrics.count ? "所选指标" : "部分指标"
+                parts.append("\(who)无法确定上次同步时间，本次增量可能较多。")
+            }
+            guard !parts.isEmpty else { return .direct(unprogressed: Set(none)) }
+            if !none.isEmpty {
+                parts.append("另有\(metricList(none))还没有同步进度，将导出全部历史。")
+            }
+            return .confirm(spanText: parts.joined())
         }
     }
 
-    private func spanText() -> String {
-        switch settings.mode {
-        case .range:
-            let days = max(1, Int((settings.rangeEnd.timeIntervalSince(settings.rangeStart) / 86_400).rounded()))
-            return "本次将导出指定时间段约 \(days) 天的数据。"
-        case .incremental:
-            if let last = settings.lastSyncDate {
-                let days = max(1, Int((Date().timeIntervalSince(last) / 86_400).rounded()))
-                return "本次将导出自上次同步约 \(days) 天的数据。"
-            } else {
-                return "尚未同步过，本次将导出全部历史数据，可能较多。"
+    /// 读取结果里，没有可用进度且含早于阈值数据的指标（按注册顺序）。在后台线程调用。
+    nonisolated static func unprogressedHistory(in samples: [HealthSample], unprogressed: Set<HealthMetric>,
+                                                thresholdDays: Int, now: Date) -> [HealthMetric] {
+        guard !unprogressed.isEmpty else { return [] }
+        let cutoff = now.addingTimeInterval(-TimeInterval(thresholdDays) * 86_400)
+        var found = Set<HealthMetric>()
+        // samples 已按 start 升序：遇到不早于阈值的样本即可停止。
+        for sample in samples {
+            guard sample.start < cutoff else { break }
+            if let metric = HealthMetric(rawValue: sample.type), unprogressed.contains(metric) {
+                found.insert(metric)
+                if found.count == unprogressed.count { break }
             }
         }
+        return HealthMetric.registered.filter(found.contains)
+    }
+
+    /// 探测结果里需要先弹确认的指标（按注册顺序）：最早样本早于阈值（old），或探测失败、范围未知（unknown）。
+    nonisolated static func probeFlagged(_ results: [HealthMetric: HealthKitManager.OldestProbe],
+                                         thresholdDays: Int, now: Date) -> (old: [HealthMetric], unknown: [HealthMetric]) {
+        let cutoff = now.addingTimeInterval(-TimeInterval(thresholdDays) * 86_400)
+        var old: [HealthMetric] = []
+        var unknown: [HealthMetric] = []
+        for metric in HealthMetric.registered {
+            switch results[metric] {
+            case .oldest(let date) where date < cutoff: old.append(metric)
+            case .failed: unknown.append(metric)
+            default: break
+            }
+        }
+        return (old, unknown)
+    }
+
+    /// 探测触发确认时的说明文案。
+    nonisolated static func probeConfirmText(old: [HealthMetric], unknown: [HealthMetric]) -> String {
+        var parts: [String] = []
+        if !old.isEmpty {
+            parts.append("\(metricList(old))还没有同步进度，本次将导出全部历史数据，可能较多。")
+        }
+        if !unknown.isEmpty {
+            parts.append("无法确认\(metricList(unknown))的数据范围，可能较多。")
+        }
+        return parts.joined()
+    }
+
+    /// 「「心率」「步数」等 5 项指标」式的简短列表。
+    nonisolated static func metricList(_ metrics: [HealthMetric]) -> String {
+        let names = "「" + metrics.prefix(3).map(\.displayName).joined(separator: "」「") + "」"
+        return metrics.count > 3 ? "\(names)等 \(metrics.count) 项指标" : names
+    }
+
+    // MARK: 任务链
+
+    /// 最近一次启动的估算 / 读取任务。每个新任务先等它结束（即使它或新任务已被取消），
+    /// 所以取消后立刻重开时，新一轮查询要等旧一轮的查询全部停止后才开始，两轮不会重叠。
+    private var lastWork: Task<Void, Never>?
+
+    @discardableResult
+    private func chainWork(_ body: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let previous = lastWork
+        let task = Task {
+            // 等待前序任务不受本任务取消影响：取消了也要等它收尾。
+            await previous?.value
+            await body()
+        }
+        lastWork = task
+        return task
     }
 
     // MARK: 确认流程
 
-    private func presentConfirm() {
-        let snap = makeSnapshot()
+    private func presentConfirm(snapshot snap: ExportSnapshot, metrics: [HealthMetric], spanText: String) {
         confirmSnapshot = snap
-        let recent = snap.thresholdDays
-        confirm = LargeExportConfirm(spanText: spanText(), estimatedCount: nil, recentDays: recent)
+        confirmMetrics = metrics
+        confirm = LargeExportConfirm(spanText: spanText, estimatedCount: nil, recentDays: snap.thresholdDays)
 
-        let metrics = selectedMetricsInOrder
         let mode = snap.mode
         let start = snap.mode == .range ? snap.rangeStart : nil
         let end = snap.mode == .range ? snap.rangeEnd : nil
 
-        fetchTask?.cancel()
-        pendingOutcome = nil
-        fetchTask = Task { [weak self] in
-            guard let self else { return }
+        cancelEstimate()
+        let id = UUID()
+        estimateID = id
+        fetchTask = chainWork { [weak self] in
+            guard let self, !Task.isCancelled, self.estimateID == id else { return }
             do {
                 let outcome = try await self.health.fetch(metrics: metrics, mode: mode, start: start, end: end)
-                if Task.isCancelled { return }
+                guard !Task.isCancelled, self.estimateID == id else { return }
                 self.pendingOutcome = outcome
                 self.confirm?.estimatedCount = outcome.samples.count
             } catch {
-                if Task.isCancelled { return }
+                guard !Task.isCancelled, self.estimateID == id else { return }
+                self.estimateID = nil
                 self.confirm = nil
+                self.confirmSnapshot = nil
+                self.confirmMetrics = nil
                 self.errorMessage = error.localizedDescription
             }
         }
+    }
+
+    /// 取消当前估算并让它的结果作废。任务本身仍留在任务链上，下一轮会先等它收尾。
+    private func cancelEstimate() {
+        fetchTask?.cancel()
+        fetchTask = nil
+        estimateID = nil
+        pendingOutcome = nil
+    }
+
+    /// 启动一次可取消的读取 / 生成文件（接在任务链上）。调用前须已同步置 isWorking（连点守护）。
+    private func beginReading(_ work: @escaping @MainActor () async -> Void) {
+        let id = UUID()
+        readID = id
+        isReading = true
+        readTask = chainWork { [self] in
+            await work()
+            guard readID == id else { return }
+            readID = nil
+            readTask = nil
+            isReading = false
+            isWorking = false
+        }
+    }
+
+    /// 取消正在进行的读取：停止查询，不生成文件、不提交进度、不更新上次同步。
+    func cancelReading() {
+        readTask?.cancel()
+    }
+
+    /// 读取被取消时的收尾：不当作错误。
+    private func noteReadingCancelled() {
+        statusMessage = "已取消读取，没有生成文件。"
+    }
+
+    private static func isCancellation(_ error: Error) -> Bool {
+        error is CancellationError || Task.isCancelled
     }
 
     /// 继续导出全部：复用确认阶段已取的样本，不重复查询。
@@ -355,34 +499,41 @@ final class ExportModel {
         guard !isWorking else { return }
         isWorking = true
         let snap = confirmSnapshot ?? makeSnapshot()
+        let metrics = confirmMetrics ?? selectedMetricsInOrder
         confirm = nil
         confirmSnapshot = nil
-        pendingOutcome = nil
-        Task {
-            defer { isWorking = false }
-            await finishExport(outcome: outcome, isFullIncremental: outcome.isIncremental, snapshot: snap)
+        confirmMetrics = nil
+        cancelEstimate()
+        beginReading { [self] in
+            await finishExport(outcome: outcome, metrics: metrics,
+                               isFullIncremental: outcome.isIncremental, snapshot: snap)
         }
     }
 
     /// 仅导出最近 N 天：取消进行中的全量查询，改跑局部 range 读取（不动 anchor / lastSyncDate）。
+    /// 与确认弹层使用同一批指标。
     func confirmRecentOnly() {
         // 连点守护：同步置 isWorking，同一 runloop 内的第二次点击直接被拦下。
         guard !isWorking else { return }
         isWorking = true
         let snap = confirmSnapshot ?? makeSnapshot()
-        let metrics = selectedMetricsInOrder
+        let metrics = confirmMetrics ?? selectedMetricsInOrder
         confirm = nil
         confirmSnapshot = nil
-        fetchTask?.cancel()
-        pendingOutcome = nil
+        confirmMetrics = nil
+        cancelEstimate()
         let recentSnap = Self.recentSnapshot(from: snap, now: Date())
         let start = recentSnap.rangeStart
         let end = recentSnap.rangeEnd
-        Task {
-            defer { isWorking = false }
+        // 任务链保证被取消的全量估算停止后才发起最近 N 天的查询。
+        beginReading { [self] in
+            guard !Task.isCancelled else { return noteReadingCancelled() }
             do {
                 let outcome = try await health.fetch(metrics: metrics, mode: .range, start: start, end: end)
-                await finishExport(outcome: outcome, isFullIncremental: false, snapshot: recentSnap)
+                guard !Task.isCancelled else { return noteReadingCancelled() }
+                await finishExport(outcome: outcome, metrics: metrics, isFullIncremental: false, snapshot: recentSnap)
+            } catch where Self.isCancellation(error) {
+                noteReadingCancelled()
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -390,25 +541,60 @@ final class ExportModel {
     }
 
     func confirmCancel() {
-        fetchTask?.cancel()
-        pendingOutcome = nil
+        cancelEstimate()
         confirm = nil
         confirmSnapshot = nil
+        confirmMetrics = nil
     }
 
     // MARK: 执行
 
-    private func runExport(mode: SyncMode, start: Date?, end: Date?, isFullIncremental: Bool) {
+    private func runExport(snapshot snap: ExportSnapshot, metrics: [HealthMetric], unprogressed: Set<HealthMetric>) {
         // 连点守护：同步置 isWorking（原来在 Task 体内，同一 runloop 内连点会双启动）。
         guard !isWorking else { return }
         isWorking = true
-        let snap = makeSnapshot()
-        let metrics = selectedMetricsInOrder
-        Task {
-            defer { isWorking = false }
+        let isFullIncremental = snap.mode == .incremental
+        let start = snap.mode == .range ? snap.rangeStart : nil
+        let end = snap.mode == .range ? snap.rangeEnd : nil
+        let mode = snap.mode
+        let thresholdDays = snap.thresholdDays
+        cancelEstimate()
+        beginReading { [self] in
+            guard !Task.isCancelled else { return noteReadingCancelled() }
             do {
+                // 没有可用进度的指标先探测最早一条样本：早于阈值或探测失败时，在完整读取前弹确认。
+                if !unprogressed.isEmpty {
+                    let probeMetrics = metrics.filter(unprogressed.contains)
+                    let probes = try await health.probeOldest(probeMetrics)
+                    guard !Task.isCancelled else { return noteReadingCancelled() }
+                    let flagged = Self.probeFlagged(probes, thresholdDays: thresholdDays, now: Date())
+                    if !flagged.old.isEmpty || !flagged.unknown.isEmpty {
+                        presentConfirm(snapshot: snap, metrics: metrics,
+                                       spanText: Self.probeConfirmText(old: flagged.old, unknown: flagged.unknown))
+                        return
+                    }
+                }
                 let outcome = try await health.fetch(metrics: metrics, mode: mode, start: start, end: end)
-                await finishExport(outcome: outcome, isFullIncremental: isFullIncremental, snapshot: snap)
+                guard !Task.isCancelled else { return noteReadingCancelled() }
+                // 兜底：探测与读取之间可能有补录。没有可用进度的指标读到早于阈值的数据时改为弹确认（条数已知），不直接生成文件。
+                let now = Date()
+                let history = await Task.detached(priority: .userInitiated) {
+                    Self.unprogressedHistory(in: outcome.samples, unprogressed: unprogressed,
+                                             thresholdDays: thresholdDays, now: now)
+                }.value
+                guard !Task.isCancelled else { return noteReadingCancelled() }
+                if !history.isEmpty {
+                    confirmSnapshot = snap
+                    confirmMetrics = metrics
+                    pendingOutcome = outcome
+                    confirm = LargeExportConfirm(
+                        spanText: "\(Self.metricList(history))还没有同步进度，本次将导出全部历史数据，可能较多。",
+                        estimatedCount: outcome.samples.count, recentDays: snap.thresholdDays)
+                    return
+                }
+                await finishExport(outcome: outcome, metrics: metrics, isFullIncremental: isFullIncremental, snapshot: snap)
+            } catch where Self.isCancellation(error) {
+                noteReadingCancelled()
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -418,8 +604,8 @@ final class ExportModel {
     /// 序列化并落盘 JSON、打开预览；文件成功落盘后才提交 anchor（仅全量增量）。
     /// 顺序不可颠倒：写盘失败（磁盘满 / 编码错误 / 临时目录被清）时绝不能推进同步位置，
     /// 否则这些样本下次增量会被永久跳过 —— 这正是 anchor 延迟提交设计要防的失败模式。
-    private func finishExport(outcome: HealthKitManager.FetchOutcome, isFullIncremental: Bool,
-                              snapshot: ExportSnapshot) async {
+    private func finishExport(outcome: HealthKitManager.FetchOutcome, metrics: [HealthMetric],
+                              isFullIncremental: Bool, snapshot: ExportSnapshot) async {
         let device = ExportDocument.DeviceInfo(
             model: UIDevice.current.model,
             os: "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
@@ -429,15 +615,34 @@ final class ExportModel {
             start: snapshot.mode == .range ? snapshot.rangeStart : nil,
             end: snapshot.mode == .range ? snapshot.rangeEnd : nil
         )
+        // 本次所选指标全部被明确跳过（未授权），或增量读取没有任何指标拿到进度：不生成文件、不报成功、
+        // 不刷新同步时间。各模式都适用；指标正常读取但没有数据的合法空结果不受影响。
+        let allSkipped = !metrics.isEmpty && Set(metrics).isSubset(of: outcome.skippedMetrics)
+        if allSkipped || (isFullIncremental && outcome.pendingAnchors.isEmpty) {
+            statusMessage = nil
+            errorMessage = isFullIncremental
+                ? "所选指标都无法读取（可能未授权），没有生成文件，也没有更新同步进度。"
+                : "所选指标都无法读取（可能未授权），没有生成文件。"
+            return
+        }
         do {
             let health = self.health
             let profile = await Task.detached(priority: .userInitiated) { health.readProfile() }.value
+            guard !Task.isCancelled else { return noteReadingCancelled() }
+            // 旧文件在确认没有取消后才删除：编码期间取消时丢弃新文件，上一份仍可用。
             let artifact = try await Self.produceArtifact(samples: outcome.samples,
                                                           device: device,
                                                           range: range,
                                                           includeUUID: snapshot.includeUUID,
                                                           profile: profile,
-                                                          replacing: exportFileURL)
+                                                          replacing: nil)
+            guard !Task.isCancelled else {
+                try? FileManager.default.removeItem(at: artifact.fileURL)
+                return noteReadingCancelled()
+            }
+            if let previousURL = exportFileURL, previousURL != artifact.fileURL {
+                try? FileManager.default.removeItem(at: previousURL)
+            }
             // 写盘成功，此刻才提交 anchor / lastSyncDate（仅全量增量）。
             if isFullIncremental {
                 health.commit(outcome)

@@ -134,7 +134,7 @@ ExporterTests/ExporterTests.swift   JSONExporter 单测（Swift Testing）
 3. **授权按钮可再触发**：HealthKit 面板系统只弹一次。用 `getRequestStatusForAuthorization` 判断——未决弹面板；已决（`.unnecessary`）弹说明 alert + 「去设置」（`openSettingsURLString`）。按钮文案动态。
 4. **轻量探测显示状态**：授权后/进入时并行跑 limit=1 查询（`probeLatest`），保守标注每个指标「最近 X」/「无数据或未授权」。
 5. **增量显示上次同步**：`AppSettings.lastSyncDate` 持久化，增量模式显示「上次同步：X」/「尚未同步过（将导出全部历史）」。
-6. **大导出确认弹层**：导出跨度 > 阈值（`largeExportThresholdDays`，默认 3 天，设置里可配）时，弹自定义弹层（非系统 alert，因 alert 文案弹出后不可更新）：先显示「估算中…」，后台查询返回后异步填入「约 N 条样本」；按钮 **继续全部 / 仅最近 N 天 / 取消**。
+6. **大导出确认弹层**：导出跨度 > 阈值（`largeExportThresholdDays`，默认 3 天，设置里可配）时，弹自定义弹层（非系统 alert，因 alert 文案弹出后不可更新）：先显示「估算中…」，后台查询返回后异步填入「约 N 条样本」；按钮 **继续全部 / 仅最近 N 天 / 取消**。增量模式的跨度按**所选指标里最旧的进度时间**估算（`AnchorStore` 保存 anchor 时同时记下该指标的读取时间）。进度三态：没有可用 anchor（从未保存或解档失败，读取从头开始）/ 旧版无时间（anchor 仍有效、读取只取其后新增，按「无法确定上次同步时间，本次增量可能较多」提示）/ 带时间。所选指标都没有可用 anchor 按全部历史提示；部分指标没有可用 anchor 时，先对这些指标各做一次 limit 1、开始时间升序的探测（同样受 12 项窗口与取消约束），最早样本早于阈值或探测出错（除明确的授权未决 / 被拒外的任何查询错误，逐对象类型也一样，不沿用完整读取对逐对象类型的宽松跳过）就在完整读取前弹确认，空结果和明确未授权不提示；读后再检查一次作兜底（探测后补录的情况）。确认、「继续全部」与「仅最近」用同一批指标快照。读取 / 生成文件期间首页显示「取消」，取消后不写文件、不提交。本次所选指标全部被明确跳过（未授权）时，各模式都不生成文件、不报成功。
 
 ### 导出提速 + Schema v2（本轮）
 1. **Schema v2 紧凑格式**（见 §4）：`ExportDocument` 按指标分组 + columns/rows 单行紧凑行 + 来源索引表 + start/durationSec 时间编码；UUID 改为设置开关（默认关）。高频数据下文件体积约缩至 v1 的 1/4。
@@ -148,14 +148,14 @@ ExporterTests/ExporterTests.swift   JSONExporter 单测（Swift Testing）
 2. **HK 映射**：标识符 = `rawValue` 首字母大写 + 特例表（`VO2Max`/`UVExposure`/`AudioExposureEvent` 历史更名）；单位 = 显式 `HKUnit` 字典（25 种，不用 `HKUnit(from:)` 解析）。两者均有全量单测。
 3. **转换按 kind 分派**：quantity/category 通用路径 + 7 种特殊样本类型专属转换（见 §4 附加列）；category 值名称表覆盖睡眠/症状/经期/事件等全部已知枚举。
 4. **授权**：标准读集合 + characteristics 一并请求；**逐对象授权类型（视力处方/用药）绝不能进标准授权 API**（见 §13）。
-5. **并发窗口**：fetch 同时最多 12 个 HK 查询（近 200 类型不再无界并发）。
+5. **并发窗口**：fetch 同时最多 12 个 HK 查询（近 200 类型不再无界并发）。取消时不再补发查询，已启动的查询经 `HealthQueryEngine` 停止（`healthStore.stop`），每个查询的取消/结果/迟到回调只收尾一次（`QueryCompletionGate`）；估算、探测、读取都接在 `ExportModel` 的任务链上，新任务（即使自身已被取消）先等前一个收尾，取消后立即重开也不会两轮叠加。
 6. **UI**：指标区改为 14 分类 `DisclosureGroup`（默认收起）+ 组全选 + 顶部全选/全不选 + 已选计数；探测改为懒加载（展开分类才查询该组，结果缓存，启动零查询）。
 7. **Profile**：导出时后台读取个人特征，写入顶层 `profile`。
 
 ## 6. 关键技术决策与理由
 
 - **并发隔离**：工程全局默认 MainActor。只把「纯数据 + 查询 + 编码 + 网络」标 `nonisolated`/`Sendable` 移出主线程；UI 状态类（`ExportModel`/`AppSettings`/`HealthKitManager` 的可观察状态）保持 `@MainActor`。`@MainActor` class 隐式 `Sendable`，可在任务组捕获 `self`。`HealthKitManager` 的 `healthStore`/`anchorStore` 用 `nonisolated let`（二者 Sendable/线程安全）以便后台查询方法访问。目标：编译零警告（Swift 5 模式下隔离冲突仅警告）。
-- **anchor 延迟提交**（重要正确性）：为给确认弹层估算条数会先跑完整查询；若此时立即落盘 anchor，用户点「取消」后 anchor 已错误前移 → 下次增量漏数据。故 `fetchIncremental` **不落盘 anchor**，把新 anchor 归档为 `Data` 随 `FetchOutcome` 带回；只有用户确认「继续全部」/小跨度直接导出时才 `health.commit(outcome)` 落盘并更新 `lastSyncDate`。「仅最近 N 天」「取消」都不动 anchor/lastSyncDate。anchor 以 `Data` 跨任务边界传递，保持 `Sendable` 零警告。
+- **anchor 延迟提交**（重要正确性）：为给确认弹层估算条数会先跑完整查询；若此时立即落盘 anchor，用户点「取消」后 anchor 已错误前移 → 下次增量漏数据。故 `fetchIncremental` **不落盘 anchor**，把新 anchor 归档为 `Data` 随 `FetchOutcome` 带回；只有用户确认「继续全部」/小跨度直接导出时才 `health.commit(outcome)` 落盘并更新 `lastSyncDate`。「仅最近 N 天」「取消」都不动 anchor/lastSyncDate。增量读取没有任何指标拿到 anchor（如全部未授权被跳过）时不生成文件、不报成功、不更新 lastSyncDate。anchor 以 `Data` 跨任务边界传递，保持 `Sendable` 零警告。
 - **不双查**：确认弹层的预估与「继续全部」复用**同一次**查询结果（`pendingOutcome`），不重复昂贵查询。
 - **「仅最近 N 天」语义**：走 `mode: .range`、`[now-N, now]` 局部读取，不推进 anchor、不更新 lastSyncDate，保持增量语义干净。
 - **授权状态不可知**：HealthKit 不暴露读权限具体状态、对拒绝读取静默返回空且不报错 → 无法区分「未授权」与「确实无数据」。因此探测只能正向确认（读到=有数据/已授权），UI 一律保守措辞。
