@@ -71,9 +71,12 @@ deduplicated into an index table.
 - 📤 **Local or remote export** — share / copy the `.json` via `ShareLink`, or POST it to your
   endpoint with an optional `Authorization` header (both stored in the Keychain). With no endpoint
   configured, it degrades gracefully to local preview. A manual send happens only when you tap
-  **Send to API** in the preview; resending a kept file to a different address asks first.
-- 🔁 **Recoverable manual sends** — if a manual send fails or its result is unconfirmed, the file is
-  kept for 72 hours and can be reopened from the home screen. Nothing is resent automatically.
+  **Send to API** in the preview. Resending a kept file asks first when the primary or backup host
+  has changed since the original send, or when the original address can't be verified (changing
+  only the path or port doesn't ask).
+- 🔁 **Recoverable manual sends** — the home screen keeps only the most recent file whose manual
+  send was actually attempted but failed or went unconfirmed, for 72 hours, and you can reopen it
+  from there. Nothing is resent automatically.
 - 🛰️ **Optional background push** — off by default; it turns on only after you tap Done in Settings
   (Cancel never turns it on, turning it off takes effect at once). When HealthKit reports new data it
   sends the selected regular samples in pages of up to 5,000, and each wake-up wraps up within about
