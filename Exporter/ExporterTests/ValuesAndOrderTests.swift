@@ -95,3 +95,32 @@ struct WorkoutDistanceTests {
         #expect(Self.distance(.cycling, [.distanceWalkingRunning: 4]) == 4)
     }
 }
+
+// MARK: - 14 · 孕期/产后出血分级
+
+struct BleedingValueTests {
+    /// SDK：bleedingDuringPregnancy / bleedingAfterPregnancy / menstrualFlow 的值都是 HKCategoryValueVaginalBleeding。
+    @Test(arguments: ["bleedingDuringPregnancy", "bleedingAfterPregnancy", "menstrualFlow"])
+    func vaginalBleedingLevelsMapToMeanings(raw: String) throws {
+        let metric = try #require(HealthMetric(rawValue: raw))
+        let levels: [(HKCategoryValueVaginalBleeding, String)] = [
+            (.unspecified, "unspecified"), (.light, "light"), (.medium, "medium"),
+            (.heavy, "heavy"), (.none, "none"),
+        ]
+        for (level, name) in levels {
+            #expect(HealthKitManager.categoryValueName(metric: metric, rawValue: level.rawValue) == name, "\(raw) \(level.rawValue)")
+        }
+        // 未知值保留编号回退。
+        #expect(HealthKitManager.categoryValueName(metric: metric, rawValue: 0) == "value0")
+        #expect(HealthKitManager.categoryValueName(metric: metric, rawValue: 99) == "value99")
+    }
+
+    /// 锁定 SDK 原始值（HKCategoryValues.h：1...5），防止映射表与枚举错位。
+    @Test func sdkRawValues() {
+        #expect(HKCategoryValueVaginalBleeding.unspecified.rawValue == 1)
+        #expect(HKCategoryValueVaginalBleeding.light.rawValue == 2)
+        #expect(HKCategoryValueVaginalBleeding.medium.rawValue == 3)
+        #expect(HKCategoryValueVaginalBleeding.heavy.rawValue == 4)
+        #expect(HKCategoryValueVaginalBleeding.none.rawValue == 5)
+    }
+}

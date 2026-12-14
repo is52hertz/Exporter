@@ -820,7 +820,8 @@ final class HealthKitManager {
             return name(rawValue, ["unspecified", "noChange", "decreased", "increased"], base: 0)
         case "moodChanges", "sleepChanges":
             return name(rawValue, ["present", "notPresent"], base: 0)
-        case "menstrualFlow":
+        case "menstrualFlow", "bleedingDuringPregnancy", "bleedingAfterPregnancy":
+            // 三者的值都是 HKCategoryValueVaginalBleeding（SDK HKTypeIdentifiers.h 注释；枚举 1...5）。
             return name(rawValue, ["unspecified", "light", "medium", "heavy", "none"], base: 1)
         case "cervicalMucusQuality":
             return name(rawValue, ["dry", "sticky", "creamy", "watery", "eggWhite"], base: 1)
