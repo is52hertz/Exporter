@@ -1,0 +1,97 @@
+//
+//  ValuesAndOrderTests.swift
+//  ExporterTests
+//
+//  数值与顺序：多项运动总距离（13）、孕期/产后出血分级（14）、同刻样本的固定顺序（17）、摘要数据范围（18）。
+//
+
+import Foundation
+import HealthKit
+import Testing
+@testable import Exporter
+
+// MARK: - 13 · 体能训练总距离
+
+struct WorkoutDistanceTests {
+    private typealias Segment = HealthKitManager.WorkoutDistanceSegment
+    private static let base = Date(timeIntervalSince1970: 1_700_000_000)
+
+    private static func segment(_ type: HKWorkoutActivityType, from start: TimeInterval, to end: TimeInterval,
+                                _ totals: [HKQuantityTypeIdentifier: Double]) -> Segment {
+        Segment(activityType: type, start: base.addingTimeInterval(start),
+                end: base.addingTimeInterval(end), totalsKm: totals)
+    }
+
+    private static func distance(_ type: HKWorkoutActivityType,
+                                 _ totals: [HKQuantityTypeIdentifier: Double],
+                                 segments: [Segment] = []) -> Double? {
+        HealthKitManager.workoutDistanceKm(activityType: type, totalsKm: totals, segments: segments)
+    }
+
+    /// 铁人三项：游 1.5 + 骑 40 + 跑 10 = 51.5 km。整场统计里三种距离都有，旧实现只取第一项（步行+跑步 10）。
+    @Test func triathlonSumsEachLegOnce() throws {
+        let totals: [HKQuantityTypeIdentifier: Double] = [.distanceWalkingRunning: 10, .distanceCycling: 40,
+                                                          .distanceSwimming: 1.5]
+        let legs = [
+            Self.segment(.swimming, from: 0, to: 1800, [.distanceSwimming: 1.5]),
+            Self.segment(.transition, from: 1800, to: 2000, [:]),
+            Self.segment(.cycling, from: 2000, to: 6000, [.distanceCycling: 40]),
+            Self.segment(.transition, from: 6000, to: 6100, [:]),
+            Self.segment(.running, from: 6100, to: 9000, [.distanceWalkingRunning: 10]),
+        ]
+        let km = try #require(Self.distance(.swimBikeRun, totals, segments: legs))
+        #expect(abs(km - 51.5) < 1e-9)
+        // 分段顺序打乱结果不变；与已计入分段重叠的分段不重复累加。
+        let shuffled = [legs[4], legs[2], legs[0], legs[3], legs[1]]
+            + [Self.segment(.running, from: 8000, to: 8500, [.distanceWalkingRunning: 3])]
+        let again = try #require(Self.distance(.swimBikeRun, totals, segments: shuffled))
+        #expect(abs(again - 51.5) < 1e-9)
+    }
+
+    /// 没有分段记录的多项运动：整场的游泳、骑车、步行+跑步三种距离相加。
+    @Test func triathlonWithoutSegmentsSumsLegTotals() throws {
+        let totals: [HKQuantityTypeIdentifier: Double] = [.distanceWalkingRunning: 10, .distanceCycling: 40,
+                                                          .distanceSwimming: 1.5]
+        let km = try #require(Self.distance(.swimBikeRun, totals))
+        #expect(abs(km - 51.5) < 1e-9)
+        // 有分段但分段都没有距离统计：同样回到整场三项相加。
+        let empty = [Self.segment(.swimming, from: 0, to: 10, [:]), Self.segment(.running, from: 10, to: 20, [:])]
+        let fallback = try #require(Self.distance(.swimBikeRun, totals, segments: empty))
+        #expect(abs(fallback - 51.5) < 1e-9)
+    }
+
+    /// 第一项为零：零值不再挡住后面的真实距离。
+    @Test func zeroFirstStatisticDoesNotHideRealDistance() throws {
+        // 骑行：步行+跑步统计为 0，旧实现返回 0。
+        #expect(Self.distance(.cycling, [.distanceWalkingRunning: 0, .distanceCycling: 25]) == 25)
+        // 没有对应距离类型的运动：取候选顺序里首个大于 0 的值。
+        #expect(Self.distance(.other, [.distanceWalkingRunning: 0, .distanceCycling: 12]) == 12)
+        // 铁人三项第一段距离为 0：照常累加后面各段。
+        let legs = [
+            Self.segment(.swimming, from: 0, to: 100, [.distanceSwimming: 0]),
+            Self.segment(.cycling, from: 100, to: 200, [.distanceCycling: 30]),
+            Self.segment(.running, from: 200, to: 300, [.distanceWalkingRunning: 5]),
+        ]
+        #expect(Self.distance(.swimBikeRun, [:], segments: legs) == 35)
+        // 都是 0 时仍是 0（有记录），不是缺失。
+        #expect(Self.distance(.other, [.distanceWalkingRunning: 0]) == 0)
+    }
+
+    /// 全部缺失：输出 null（nil），不是 0。
+    @Test func allMissingIsNil() {
+        #expect(Self.distance(.running, [:]) == nil)
+        #expect(Self.distance(.other, [:]) == nil)
+        #expect(Self.distance(.swimBikeRun, [:]) == nil)
+        #expect(Self.distance(.swimBikeRun, [:], segments: [Self.segment(.swimming, from: 0, to: 10, [:])]) == nil)
+    }
+
+    /// 单项运动取对应类型的统计，不再取候选顺序里的第一项。
+    @Test func singleSportUsesItsOwnStatistic() {
+        #expect(Self.distance(.swimming, [.distanceWalkingRunning: 0.4, .distanceSwimming: 2]) == 2)
+        #expect(Self.distance(.running, [.distanceWalkingRunning: 8, .distanceCycling: 1]) == 8)
+        #expect(Self.distance(.wheelchairRunPace, [.distanceWalkingRunning: 0.1, .distanceWheelchair: 3]) == 3)
+        #expect(Self.distance(.snowboarding, [.distanceWalkingRunning: 1, .distanceDownhillSnowSports: 9]) == 9)
+        // 对应统计缺失时退回候选顺序，不会因此变成 null。
+        #expect(Self.distance(.cycling, [.distanceWalkingRunning: 4]) == 4)
+    }
+}

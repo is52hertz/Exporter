@@ -709,19 +709,99 @@ final class HealthKitManager {
         }
     }
 
-    /// 体能训练总距离：按运动形态依次尝试各距离统计，取首个有值的（单位 km）。
+    /// 体能训练总距离（km）：读出整场与（多项运动时）各分段的距离统计，交给纯函数按运动类型选取。
     private nonisolated static func workoutDistanceKm(_ workout: HKWorkout) -> Double? {
-        let candidates: [HKQuantityTypeIdentifier] = [
-            .distanceWalkingRunning, .distanceCycling, .distanceSwimming, .distanceWheelchair,
-            .distanceRowing, .distancePaddleSports, .distanceCrossCountrySkiing,
-            .distanceDownhillSnowSports, .distanceSkatingSports,
-        ]
-        for identifier in candidates {
-            if let sum = workout.statistics(for: HKQuantityType(identifier))?.sumQuantity() {
-                return sum.doubleValue(for: .meterUnit(with: .kilo))
+        func totalsKm(_ statistics: (HKQuantityType) -> HKStatistics?) -> [HKQuantityTypeIdentifier: Double] {
+            var totals: [HKQuantityTypeIdentifier: Double] = [:]
+            for identifier in workoutDistanceCandidates {
+                if let sum = statistics(HKQuantityType(identifier))?.sumQuantity() {
+                    totals[identifier] = sum.doubleValue(for: .meterUnit(with: .kilo))
+                }
+            }
+            return totals
+        }
+        let segments: [WorkoutDistanceSegment]
+        if workout.workoutActivityType == .swimBikeRun {
+            segments = workout.workoutActivities.map { activity in
+                WorkoutDistanceSegment(activityType: activity.workoutConfiguration.activityType,
+                                       start: activity.startDate,
+                                       end: activity.endDate ?? activity.startDate,
+                                       totalsKm: totalsKm(activity.statistics(for:)))
+            }
+        } else {
+            segments = []
+        }
+        return workoutDistanceKm(activityType: workout.workoutActivityType,
+                                 totalsKm: totalsKm(workout.statistics(for:)),
+                                 segments: segments)
+    }
+
+    /// 多项运动的一个分段（HKWorkoutActivity）：运动类型、时间段和该段各距离统计（km）。
+    nonisolated struct WorkoutDistanceSegment {
+        let activityType: HKWorkoutActivityType
+        let start: Date
+        let end: Date
+        let totalsKm: [HKQuantityTypeIdentifier: Double]
+    }
+
+    /// 已知的距离统计；也是没有对应距离类型时的候选顺序。
+    private nonisolated static var workoutDistanceCandidates: [HKQuantityTypeIdentifier] {
+        [.distanceWalkingRunning, .distanceCycling, .distanceSwimming, .distanceWheelchair,
+         .distanceRowing, .distancePaddleSports, .distanceCrossCountrySkiing,
+         .distanceDownhillSnowSports, .distanceSkatingSports]
+    }
+
+    /// 体能训练总距离（km）。
+    /// - 单项运动：取该运动类型对应的距离统计（跑步取步行+跑步、骑行取骑车、游泳取游泳……）。
+    /// - 多项运动（游骑跑）：按各分段的运动类型分别取该段的距离并累加；分段按开始时间排列，
+    ///   与已计入分段重叠的分段跳过，整场统计不再另加，避免重复计数。没有分段或分段都没有距离时，
+    ///   整场的游泳、骑车、步行+跑步三种距离互不重叠，直接相加。
+    /// - 没有对应距离类型（或对应统计缺失）：按候选顺序取首个大于 0 的值；都为 0 时为 0；都缺失时为 nil。
+    nonisolated static func workoutDistanceKm(activityType: HKWorkoutActivityType,
+                                              totalsKm: [HKQuantityTypeIdentifier: Double],
+                                              segments: [WorkoutDistanceSegment]) -> Double? {
+        guard activityType == .swimBikeRun else {
+            return workoutDistanceKm(activityType: activityType, totalsKm: totalsKm)
+        }
+        var segmentSum: Double?
+        var coveredUntil = Date.distantPast
+        for segment in segments.sorted(by: { $0.start < $1.start }) where segment.start >= coveredUntil {
+            coveredUntil = max(segment.start, segment.end)
+            if let km = workoutDistanceKm(activityType: segment.activityType, totalsKm: segment.totalsKm) {
+                segmentSum = (segmentSum ?? 0) + km
             }
         }
-        return nil
+        if let segmentSum { return segmentSum }
+        let legs = [HKQuantityTypeIdentifier.distanceSwimming, .distanceCycling, .distanceWalkingRunning]
+            .compactMap { totalsKm[$0] }
+        if !legs.isEmpty { return legs.reduce(0, +) }
+        return workoutDistanceKm(activityType: .other, totalsKm: totalsKm)
+    }
+
+    /// 单一运动类型（整场或一个分段）的距离。
+    private nonisolated static func workoutDistanceKm(activityType: HKWorkoutActivityType,
+                                                      totalsKm: [HKQuantityTypeIdentifier: Double]) -> Double? {
+        if let identifier = distanceType(for: activityType), let km = totalsKm[identifier] {
+            return km
+        }
+        let present = workoutDistanceCandidates.compactMap { totalsKm[$0] }
+        return present.first { $0 > 0 } ?? present.first
+    }
+
+    /// 运动类型对应的距离统计；没有明确对应的返回 nil（转换场地、球类等）。
+    private nonisolated static func distanceType(for activityType: HKWorkoutActivityType) -> HKQuantityTypeIdentifier? {
+        switch activityType {
+        case .running, .walking, .hiking:                     return .distanceWalkingRunning
+        case .cycling:                                        return .distanceCycling
+        case .swimming:                                       return .distanceSwimming
+        case .wheelchairWalkPace, .wheelchairRunPace:         return .distanceWheelchair
+        case .rowing:                                         return .distanceRowing
+        case .paddleSports:                                   return .distancePaddleSports
+        case .crossCountrySkiing:                             return .distanceCrossCountrySkiing
+        case .downhillSkiing, .snowboarding, .snowSports:     return .distanceDownhillSnowSports
+        case .skatingSports:                                  return .distanceSkatingSports
+        default:                                              return nil
+        }
     }
 
     private nonisolated static func isoDateString(_ date: Date) -> String {
