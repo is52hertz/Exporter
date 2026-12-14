@@ -106,21 +106,25 @@ final class HealthKitManager {
     private nonisolated let queryEngine: HealthQueryEngine
     /// 后台分页查询与进度归档；单测注入，线上为 nil（用 HKAnchoredObjectQuery 与 AnchorStore.archive）。
     private nonisolated let backgroundQuery: BackgroundQuery?
+    /// 授权状态查询（是否已决）；单测注入可暂停的假实现，线上为 nil（查 HealthKit）。
+    private nonisolated let authorizationStatusQuery: (@Sendable ([HealthMetric]) async -> Bool)?
 
     init(anchorStore: AnchorStore = AnchorStore(),
          backgroundAnchorStore: AnchorStore = AnchorStore(keyPrefix: "backgroundAnchor"),
          queryEngine: HealthQueryEngine? = nil,
-         backgroundQuery: BackgroundQuery? = nil) {
+         backgroundQuery: BackgroundQuery? = nil,
+         authorizationStatusQuery: (@Sendable ([HealthMetric]) async -> Bool)? = nil) {
         let store = HKHealthStore()
         self.healthStore = store
         self.anchorStore = anchorStore
         self.backgroundAnchorStore = backgroundAnchorStore
         self.queryEngine = queryEngine ?? .live(store)
         self.backgroundQuery = backgroundQuery
+        self.authorizationStatusQuery = authorizationStatusQuery
     }
 
     /// 同时进行的 HealthKit 查询上限（全量近 200 类型，避免无界并发）。
-    private nonisolated static let maxConcurrentQueries = 12
+    nonisolated static let maxConcurrentQueries = 12
 
     /// 是否已发起过授权请求（HealthKit 不暴露读权限的具体状态，仅记录是否请求过）。
     private(set) var hasRequestedAuthorization = false
@@ -263,15 +267,33 @@ final class HealthKitManager {
 
     /// 授权是否已决（系统不会再弹面板）。已决后只能引导用户去系统设置 / 健康 App 修改。
     nonisolated func isAuthorizationDetermined(for metrics: [HealthMetric]) async -> Bool {
-        await authorizationRequestStatus(for: metrics) == .unnecessary
+        if let authorizationStatusQuery { return await authorizationStatusQuery(metrics) }
+        return await authorizationRequestStatus(for: metrics) == .unnecessary
     }
 
-    /// 轻量探测：返回该指标最近一条样本的时间（读到=有数据/已授权；nil=无数据或未授权）。
-    nonisolated func probeLatest(_ metric: HealthMetric) async -> Date? {
-        guard let type = metric.sampleType else { return nil }
+    /// 最近样本探测的结果（首页指标副标题）。
+    nonisolated enum LatestProbe: Sendable, Equatable {
+        /// 读到了：有数据（也说明已授权）。
+        case latest(Date)
+        /// 空结果，或明确的授权未决 / 被拒错误：HealthKit 不区分「未授权」与「无数据」，只能保守表述。
+        case empty
+        /// 其他查询错误（逐对象类型也一样，如数据库暂不可用）：这次没能读取，不猜是不是权限问题。
+        case failed
+    }
+
+    /// 轻量探测：该指标最近一条样本的时间。错误分类与 probeOldest 一致。
+    nonisolated func probeLatest(_ metric: HealthMetric) async -> LatestProbe {
+        guard let type = metric.sampleType else { return .empty }
         let sort = [NSSortDescriptor(key: HKSampleSortIdentifierEndDate, ascending: false)]
-        let samples = try? await runSampleQuery(type, predicate: nil, limit: 1, sort: sort)
-        return samples?.first?.endDate
+        do {
+            let samples = try await runSampleQuery(type, predicate: nil, limit: 1, sort: sort)
+            return samples.first.map { .latest($0.endDate) } ?? .empty
+        } catch where Self.isExplicitlyUnauthorized(error) {
+            return .empty
+        } catch {
+            // 含取消：调用方（ExportModel）丢弃被取消或已作废的探测结果，不记成「未能读取」。
+            return .failed
+        }
     }
 
     /// 最早样本探测的结果。

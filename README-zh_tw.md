@@ -62,10 +62,17 @@ Exporter 讀取**你授權的** HealthKit 資料，正規化為單一、帶版�
 - ⏱️ **兩種讀取模式** —— **增量**（`HKAnchoredObjectQuery` + *延遲提交 anchor*，取消匯出絕不前移你的
   同步游標）與**指定日期區間**（`HKSampleQuery`）。
 - 📤 **本機或遠端匯出** —— 用 `ShareLink` 分享 / 複製 `.json`，或帶可選 `Authorization` 標頭 POST 到你的
-  端點。未設定端點時優雅降級為本機預覽。傳送到遠端端點始終是一次明確、需確認的動作。
+  端點（兩者都存在鑰匙圈裡）。未設定端點時優雅降級為本機預覽。手動傳送只在你點預覽裡的「傳送到 API」時發生；
+  重送保留的檔案時，如果主位址或備用位址的主機名稱與原傳送時不同，或無法核對原傳送位址，會先確認
+  （只改路徑或連接埠不會觸發）。
+- 🔁 **手動傳送可復原** —— 首頁只保留最近一份實際發起過、但失敗或結果未確認的手動傳送檔案，保留 72 小時，
+  可在首頁重新開啟。不會自動重送。
+- 🛰️ **可選的背景推送** —— 預設關閉；只有在「設定」裡點「完成」後才開啟（點「取消」不會開啟，關閉立即生效）。
+  HealthKit 回報新資料時，按每頁最多 5000 筆傳送所選的一般樣本，每次喚醒約 25 秒內收尾。背景進度與手動匯出
+  進度分開保存，接收端確認收到一頁後才前移。可選的本機通知（預設關閉）不顯示位址。
 - ⚡ **不阻塞主執行緒** —— 資料模型、HealthKit 查詢、JSON 編碼、網路都是 `nonisolated` / `Sendable`；
-  查詢用 `withThrowingTaskGroup` 並行（有界視窗），編碼在 detached 任務上跑。大型匯出落地到暫存檔——
-  UI 只持有摘要 + 截斷預覽，絕不常駐整份 JSON 字串。
+  查詢用 `withThrowingTaskGroup` 並行（有界視窗），編碼在 detached 任務上跑。匯出按約 64 KB 分塊寫入
+  App 的匯出資料夾（不進備份），傳送時直接從檔案上傳——UI 只持有摘要 + 截斷預覽，絕不常駐整份 JSON 字串。
 - 🪟 **Liquid Glass 介面** —— iOS 26 上 SwiftUI 優先、符合 HIG，支援淺 / 深色、動態字級與 VoiceOver。
 
 ---
@@ -104,8 +111,9 @@ Exporter 讀取**你授權的** HealthKit 資料，正規化為單一、帶版�
 
 ## 💻 執行需求
 
-- **iPhone**，**iOS 26+**（部署目標 26.5）。
-- 建置需 **Xcode 26**。不支援 macOS / watchOS / iPadOS（僅 iPhone 上的 HealthKit）。
+- **iPhone**，**iOS 26+**（部署目標 26.5）。App target 也列了 iPad 裝置類型（以及透過 iPad 相容執行的
+  Apple Vision），但只為 iPhone 設計和測試。
+- 建置需 **Xcode 26**。不支援 macOS / watchOS。
 
 ---
 
@@ -124,7 +132,7 @@ open Exporter/Exporter.xcodeproj      # 用 Xcode 26 開啟，接實機後 ⌘R
 xcodebuild -project Exporter/Exporter.xcodeproj -scheme Exporter \
   -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17 Pro' build
 
-# 測試（JSON 序列化器 + 指標目錄單元測試）
+# 單元測試
 xcodebuild test -project Exporter/Exporter.xcodeproj -scheme Exporter \
   -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
   -only-testing:ExporterTests

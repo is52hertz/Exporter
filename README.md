@@ -69,12 +69,24 @@ deduplicated into an index table.
   so a cancelled export never advances your sync cursor) and a **specific date range**
   (`HKSampleQuery`).
 - 📤 **Local or remote export** — share / copy the `.json` via `ShareLink`, or POST it to your
-  endpoint with an optional `Authorization` header. With no endpoint configured, it degrades
-  gracefully to local preview. Sending to a remote endpoint is always an explicit, confirmed action.
+  endpoint with an optional `Authorization` header (both stored in the Keychain). With no endpoint
+  configured, it degrades gracefully to local preview. A manual send happens only when you tap
+  **Send to API** in the preview. Resending a kept file asks first when the primary or backup host
+  has changed since the original send, or when the original address can't be verified (changing
+  only the path or port doesn't ask).
+- 🔁 **Recoverable manual sends** — the home screen keeps only the most recent file whose manual
+  send was actually attempted but failed or went unconfirmed, for 72 hours, and you can reopen it
+  from there. Nothing is resent automatically.
+- 🛰️ **Optional background push** — off by default; it turns on only after you tap Done in Settings
+  (Cancel never turns it on, turning it off takes effect at once). When HealthKit reports new data it
+  sends the selected regular samples in pages of up to 5,000, and each wake-up wraps up within about
+  25 seconds. Background progress is kept apart from manual export progress and advances only after
+  the receiver confirms a page. Optional local notifications (off by default) never show the address.
 - ⚡ **Off the main thread** — data models, HealthKit queries, JSON encoding, and networking are
   `nonisolated` / `Sendable`; queries fan out with `withThrowingTaskGroup` (bounded window),
-  encoding runs on a detached task. Large exports are streamed to a temp file — the UI only holds a
-  summary plus a truncated preview, never the whole JSON string.
+  encoding runs on a detached task. Exports are written in ~64 KB chunks to a file in the app's
+  Exports folder (not backed up) and uploaded straight from that file — the UI only holds a summary
+  plus a truncated preview, never the whole JSON string.
 - 🪟 **Liquid Glass UI** — SwiftUI-first and HIG-compliant on iOS 26, with light/dark, Dynamic Type,
   and VoiceOver support.
 
@@ -114,8 +126,9 @@ deduplicated into an index table.
 
 ## 💻 Requirements
 
-- **iPhone**, **iOS 26+** (deployment target 26.5).
-- **Xcode 26** to build. macOS / watchOS / iPadOS are not targeted (HealthKit-on-iPhone only).
+- **iPhone**, **iOS 26+** (deployment target 26.5). The app target also lists the iPad device family
+  (and Apple Vision via iPad compatibility), but only iPhone is designed for and tested.
+- **Xcode 26** to build. macOS and watchOS are not supported.
 
 ---
 
@@ -134,7 +147,7 @@ Or from the command line:
 xcodebuild -project Exporter/Exporter.xcodeproj -scheme Exporter \
   -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17 Pro' build
 
-# Test (JSON serializer + metric-catalog unit tests)
+# Unit tests
 xcodebuild test -project Exporter/Exporter.xcodeproj -scheme Exporter \
   -sdk iphonesimulator -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
   -only-testing:ExporterTests

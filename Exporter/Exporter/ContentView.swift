@@ -7,11 +7,15 @@
 //
 
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @Bindable var model: ExportModel
     @State private var showSettings = false
     @State private var expandedCategories: Set<HealthCategory> = []
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @AccessibilityFocusState private var confirmTitleFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -68,8 +72,30 @@ struct ContentView: View {
                     ProgressView().controlSize(.large)
                 }
             }
-            .overlay {
-                confirmOverlay
+        }
+        // 确认层显示时，底层（含导航栏）对读屏隐藏，焦点只在确认层里。
+        .accessibilityHidden(model.confirm != nil)
+        // 确认层盖在整个导航栈之上，导航栏按钮也点不到。
+        .overlay {
+            confirmOverlay
+        }
+        // 挂在常驻视图上（不随确认层挂载）：条数从无到有时播报一次，包括确认层出现的第一帧就已有条数
+        // （估算很快返回、读后兜底）。排队播报，不打断焦点落到标题时的朗读。
+        .onChange(of: model.confirm?.estimatedCount) { old, _ in
+            guard let text = ExportModel.estimateAnnouncement(previousCount: old, confirm: model.confirm) else { return }
+            let queued = NSAttributedString(string: text,
+                                            attributes: [.accessibilitySpeechQueueAnnouncement: true])
+            UIAccessibility.post(notification: .announcement, argument: queued)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background:
+                model.noteEnteredBackground()
+            case .active:
+                // 例如从系统设置改完权限回来：刷新授权状态和展开中的指标，迟到的旧结果会被丢弃。
+                Task { await model.returnedToForeground(visible: expandedCategories) }
+            default:
+                break
             }
         }
     }
@@ -360,67 +386,90 @@ struct ContentView: View {
 
     // MARK: 大导出确认弹层
 
+    /// 自绘而非系统 alert：条数是弹出后异步填入的，alert 弹出后文案不能再更新。
+    /// 大字号或横屏放不下时卡片可滚动；对读屏是模态（底层已隐藏），双指擦除（escape）等同「取消」。
     @ViewBuilder
     private var confirmOverlay: some View {
         if let confirm = model.confirm {
             ZStack {
-                Color.black.opacity(0.3).ignoresSafeArea()
-                VStack(spacing: 16) {
-                    Text("数据较多")
-                        .font(.headline)
-                    Text(confirm.spanText)
-                        .font(.subheadline)
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(.secondary)
-
-                    if let count = confirm.estimatedCount {
-                        Group {
-                            if confirm.estimateIsLowerBound {
-                                Text("至少 \(count) 条样本")
-                            } else {
-                                Text("约 \(count) 条样本")
-                            }
-                        }
-                        .font(.subheadline.weight(.medium))
-                        .contentTransition(.numericText())
-                    } else {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("估算中…").foregroundStyle(.secondary)
-                        }
-                        .font(.subheadline)
+                Color.black.opacity(0.3)
+                    .ignoresSafeArea()
+                    .accessibilityHidden(true)
+                GeometryReader { proxy in
+                    ScrollView {
+                        confirmCard(confirm)
+                            .frame(maxWidth: .infinity, minHeight: proxy.size.height)
                     }
-
-                    VStack(spacing: 10) {
-                        Button {
-                            model.confirmContinueAll()
-                        } label: {
-                            Text("继续全部").frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.glassProminent)
-                        .disabled(confirm.estimatedCount == nil)
-
-                        Button {
-                            model.confirmRecentOnly()
-                        } label: {
-                            Text("仅最近 \(confirm.recentDays) 天").frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.glass)
-
-                        Button(role: .cancel) {
-                            model.confirmCancel()
-                        } label: {
-                            Text("取消").frame(maxWidth: .infinity)
-                        }
-                    }
-                    .padding(.top, 4)
+                    .scrollBounceBehavior(.basedOnSize)
                 }
-                .padding(24)
-                .frame(maxWidth: 320)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
-                .padding(40)
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityAddTraits(.isModal)
+            .accessibilityAction(.escape) { model.confirmCancel() }
+            .onAppear { confirmTitleFocused = true }
         }
+    }
+
+    private func confirmCard(_ confirm: ExportModel.LargeExportConfirm) -> some View {
+        VStack(spacing: 16) {
+            Text("数据较多")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityFocused($confirmTitleFocused)
+            Text(confirm.spanText)
+                .font(.subheadline)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.secondary)
+
+            if let count = confirm.estimatedCount {
+                Group {
+                    if confirm.estimateIsLowerBound {
+                        Text("至少 \(count) 条样本")
+                    } else {
+                        Text("约 \(count) 条样本")
+                    }
+                }
+                .font(.subheadline.weight(.medium))
+                .contentTransition(.numericText())
+            } else {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("估算中…").foregroundStyle(.secondary)
+                }
+                .font(.subheadline)
+            }
+
+            VStack(spacing: 10) {
+                Button {
+                    model.confirmContinueAll()
+                } label: {
+                    Text("继续全部").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(confirm.estimatedCount == nil)
+
+                Button {
+                    model.confirmRecentOnly()
+                } label: {
+                    Text("仅最近 \(confirm.recentDays) 天").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.glass)
+
+                Button(role: .cancel) {
+                    model.confirmCancel()
+                } label: {
+                    Text("取消").frame(maxWidth: .infinity)
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.top, 4)
+        }
+        .padding(24)
+        // 辅助字号下放宽卡片，免得每行只剩几个字。
+        .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? 560 : 320)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24))
+        .padding(.horizontal, dynamicTypeSize.isAccessibilitySize ? 16 : 40)
+        .padding(.vertical, 24)
     }
 
     // MARK: Helpers
@@ -475,11 +524,11 @@ struct ContentView: View {
     }
 
     private func subtitle(for metric: HealthMetric) -> String {
-        guard model.probedCategories.contains(metric.category) else { return "探测中…" }
-        if let date = model.probeDates[metric] {
-            return "最近 " + date.formatted(.relative(presentation: .named))
-        } else {
-            return "无数据或未授权"
+        switch model.probeDisplay(for: metric) {
+        case .loading: return "探测中…"
+        case .latest(let date): return "最近 " + date.formatted(.relative(presentation: .named))
+        case .empty: return "无数据或未授权"
+        case .failed: return "未能读取"
         }
     }
 

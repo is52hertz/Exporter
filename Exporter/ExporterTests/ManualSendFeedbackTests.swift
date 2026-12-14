@@ -171,6 +171,9 @@ struct ManualSendFeedbackTests {
         let prior = SendAttempt(date: Date(timeIntervalSince1970: 123), origin: .background,
                                 outcome: .deliveryUnconfirmed)
         fixture.model.settings.lastSendAttempt = prior
+        let priorReceipt = SendReceipt(destination: .primary, host: "prior.example.test")
+            .dated(at: Date(timeIntervalSince1970: 100))
+        fixture.model.settings.lastSendReceipt = priorReceipt
         if missing {
             try FileManager.default.removeItem(at: fixture.fileURL)
         } else {
@@ -179,11 +182,23 @@ struct ManualSendFeedbackTests {
 
         await fixture.model.send()
 
+        // 不发请求（传输里的 Issue.record 守着），不覆盖上次发送记录和收据，重启后也一样。
         #expect(fixture.model.settings.lastSendAttempt == prior)
-        #expect(fixture.model.settings.lastSendReceipt == nil)
-        // 发送前就失败：给出各自的原因，不静默返回，也不说「文件已保留」。
+        #expect(fixture.model.settings.lastSendReceipt == priorReceipt)
+        let restarted = AppSettings(defaults: try #require(UserDefaults(suiteName: fixture.suite)))
+        #expect(restarted.lastSendAttempt == prior)
+        #expect(restarted.lastSendReceipt == priorReceipt)
+        // 发送前就失败：给出各自的原因（空文件提示重新导出），不静默返回，也不说「文件已保留」。
         #expect(fixture.model.errorMessage == (missing ? RecoveryCopy.unreadableFile : RecoveryCopy.emptyFile))
+        if !missing {
+            #expect(RecoveryCopy.emptyFile.contains("重新导出"))
+        }
+        // 提示在预览里弹出（预览仍开着），不当成发送失败，也不留待恢复标记。
+        #expect(fixture.model.showPreview)
         #expect(fixture.model.manualSendOutcome == nil)
+        #expect(fixture.model.settings.recoverableExport == nil)
+        #expect(!fixture.model.isSending)
+        #expect(!fixture.model.isWorking)
     }
 
     @Test(arguments: [false, true])

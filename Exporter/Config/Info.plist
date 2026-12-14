@@ -8,6 +8,6 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Used to send your data to the backup address on your local network that you entered in Settings. Exporter does not look for or connect to any other device.</string>
+	<string>Used to send your data to the primary or backup address on your local network that you entered in Settings. Exporter does not look for or connect to any other device.</string>
 </dict>
 </plist>
