@@ -94,6 +94,77 @@ struct WorkoutDistanceTests {
         // 对应统计缺失时退回候选顺序，不会因此变成 null。
         #expect(Self.distance(.cycling, [.distanceWalkingRunning: 4]) == 4)
     }
+
+    // Sol r1：Apple 规定每场训练至少一段活动；没有显式切分时，HealthKit 会补一段与整场同类型的默认活动。
+    private static let legTotals: [HKQuantityTypeIdentifier: Double] = [
+        .distanceSwimming: 1.5, .distanceCycling: 40, .distanceWalkingRunning: 10,
+    ]
+
+    /// 与整场同类型（游骑跑）的默认分段，带同样三项统计：三项相加，不是只取首个正数（10）。
+    @Test func defaultSameTypeActivitySumsThreeLegs() throws {
+        let only = [Self.segment(.swimBikeRun, from: 0, to: 9000, Self.legTotals)]
+        let km = try #require(Self.distance(.swimBikeRun, Self.legTotals, segments: only))
+        #expect(abs(km - 51.5) < 1e-9)
+        // 整场统计缺失、只有默认分段带统计：同样 51.5。
+        let fromSegment = try #require(Self.distance(.swimBikeRun, [:], segments: only))
+        #expect(abs(fromSegment - 51.5) < 1e-9)
+    }
+
+    /// 显式分段不全：骑车段为空或没有划出，骑车距离由整场统计补上。
+    @Test func partialSegmentsFillMissingLegsFromWorkoutTotals() throws {
+        let withEmptyBike = [
+            Self.segment(.swimming, from: 0, to: 1800, [.distanceSwimming: 1.5]),
+            Self.segment(.cycling, from: 2000, to: 6000, [:]),
+            Self.segment(.running, from: 6100, to: 9000, [.distanceWalkingRunning: 10]),
+        ]
+        let a = try #require(Self.distance(.swimBikeRun, Self.legTotals, segments: withEmptyBike))
+        #expect(abs(a - 51.5) < 1e-9)
+        let noBike = [withEmptyBike[0], withEmptyBike[2]]
+        let b = try #require(Self.distance(.swimBikeRun, Self.legTotals, segments: noBike))
+        #expect(abs(b - 51.5) < 1e-9)
+    }
+
+    /// 只有一个零距离的转换段：整场已知三项照常保留。
+    @Test func zeroDistanceTransitionKeepsWorkoutTotals() throws {
+        for transition in [[HKQuantityTypeIdentifier.distanceWalkingRunning: 0.0], [:]] {
+            let only = [Self.segment(.transition, from: 1800, to: 2000, transition)]
+            let km = try #require(Self.distance(.swimBikeRun, Self.legTotals, segments: only))
+            #expect(abs(km - 51.5) < 1e-9)
+        }
+    }
+
+    /// 同一类型分两段、整场也有该类型统计：只算一次（取整场与分段合计中较大者，不相加）。
+    @Test func typeInTwoSegmentsPlusWorkoutTotalIsNotDoubleCounted() throws {
+        let legs = [
+            Self.segment(.swimming, from: 0, to: 1800, [.distanceSwimming: 1.5]),
+            Self.segment(.cycling, from: 2000, to: 6000, [.distanceCycling: 40]),
+            Self.segment(.running, from: 6100, to: 7500, [.distanceWalkingRunning: 5]),
+            Self.segment(.running, from: 7500, to: 9000, [.distanceWalkingRunning: 5]),
+        ]
+        let withTotals = try #require(Self.distance(.swimBikeRun, Self.legTotals, segments: legs))
+        #expect(abs(withTotals - 51.5) < 1e-9)
+        let segmentsOnly = try #require(Self.distance(.swimBikeRun, [:], segments: legs))
+        #expect(abs(segmentsOnly - 51.5) < 1e-9)
+        let runTotalOnly = try #require(Self.distance(.swimBikeRun, [.distanceWalkingRunning: 10], segments: legs))
+        #expect(abs(runTotalOnly - 51.5) < 1e-9)
+    }
+
+    /// 现有约定：转换段有实际距离时计入（按其距离类型；同一类型仍只算一次）。
+    @Test func transitionWithRealDistanceCountsOnce() throws {
+        let legs = [
+            Self.segment(.swimming, from: 0, to: 1800, [.distanceSwimming: 1.5]),
+            Self.segment(.transition, from: 1800, to: 2000, [.distanceWalkingRunning: 0.3]),
+            Self.segment(.cycling, from: 2000, to: 6000, [.distanceCycling: 40]),
+            Self.segment(.running, from: 6100, to: 9000, [.distanceWalkingRunning: 10]),
+        ]
+        let segmentsOnly = try #require(Self.distance(.swimBikeRun, [:], segments: legs))
+        #expect(abs(segmentsOnly - 51.8) < 1e-9)
+        // 整场步行+跑步统计已含转换段的 0.3：不再叠加。
+        let totals: [HKQuantityTypeIdentifier: Double] = [.distanceSwimming: 1.5, .distanceCycling: 40,
+                                                          .distanceWalkingRunning: 10.3]
+        let withTotals = try #require(Self.distance(.swimBikeRun, totals, segments: legs))
+        #expect(abs(withTotals - 51.8) < 1e-9)
+    }
 }
 
 // MARK: - 14 · 孕期/产后出血分级
