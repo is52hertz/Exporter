@@ -199,60 +199,167 @@ struct BleedingValueTests {
 // MARK: - 17 · 同刻样本的固定顺序
 
 struct ExportOrderTests {
-    private static let exportedAt = Date(timeIntervalSince1970: 1_700_003_600)
-    private static let device = ExportDocument.DeviceInfo(model: "iPhone", os: "iOS 26.5")
-    private static let range = ExportDocument.ExportRange(mode: .incremental, start: nil, end: nil)
     private static let t0 = Date(timeIntervalSince1970: 1_700_000_000)
 
-    private static func sample(_ type: String, _ category: String, at offset: TimeInterval,
-                               source: String, uuid: String) -> HealthSample {
-        HealthSample(type: type, category: category, value: 1, stringValue: nil, unit: "count",
+    @Test func sameInstantOrderedByCatalogThenUUID() {
+        func sample(_ type: String, at offset: TimeInterval, uuid: String) -> HealthSample {
+            HealthSample(type: type, category: "x", value: 1, stringValue: nil, unit: nil,
+                         start: Self.t0.addingTimeInterval(offset), end: Self.t0.addingTimeInterval(offset + 60),
+                         source: "s", uuid: uuid)
+        }
+        let input = [sample("futureMetric", at: 0, uuid: "0000"), sample("heartRate", at: 120, uuid: "CCCC"),
+                     sample("sleepAnalysis", at: 0, uuid: "1111"), sample("heartRate", at: 0, uuid: "BBBB"),
+                     sample("stepCount", at: 120, uuid: "YYYY"), sample("heartRate", at: 0, uuid: "AAAA"),
+                     sample("stepCount", at: 0, uuid: "ZZZZ")]
+        // t0：stepCount（活动）→ heartRate（心脏，按 UUID）→ sleepAnalysis（睡眠）→ 目录外类型殿后；然后 t0+120。
+        #expect(input.sorted(by: HealthSample.exportOrder).map(\.uuid)
+                == ["ZZZZ", "AAAA", "BBBB", "1111", "0000", "YYYY", "CCCC"])
+    }
+
+    // MARK: 手动读取（真实 fetch 路径，假查询逆序完成）
+
+    private static let fetchMetrics = ["stepCount", "flightsClimbed", "heartRate", "respiratoryRate"]
+
+    /// 每个指标：两条同在 t0、一条在 t0+60。查询结果在组内倒序返回。
+    private static func fetchReplies() -> [String: [HKSample]] {
+        let perMinute = HKUnit.count().unitDivided(by: .minute())
+        var replies: [String: [HKSample]] = [:]
+        for raw in fetchMetrics {
+            let metric = HealthMetric(rawValue: raw)!
+            let type = metric.sampleType as! HKQuantityType
+            let unit = raw.hasSuffix("Rate") ? perMinute : HKUnit.count()
+            let samples = [0.0, 0, 60].map { offset in
+                HKQuantitySample(type: type, quantity: HKQuantity(unit: unit, doubleValue: 1),
+                                 start: t0.addingTimeInterval(offset), end: t0.addingTimeInterval(offset))
+            }
+            replies[type.identifier] = samples.reversed()
+        }
+        return replies
+    }
+
+    @Test func fetchOrdersRecordsRegardlessOfCompletionOrder() async throws {
+        let replies = Self.fetchReplies()
+        let metrics = Self.fetchMetrics.map { HealthMetric(rawValue: $0)! }
+        var results: [[HealthSample]] = []
+        for reverse in [false, true] {
+            let fake = OrderedCompletionEngine(replies: replies, expectedQueries: metrics.count, reverse: reverse)
+            let manager = await MainActor.run { HealthKitManager(queryEngine: fake.engine) }
+            let outcome = try await manager.fetch(metrics: metrics, mode: .range, start: nil, end: nil)
+            #expect(fake.completionOrder == (reverse ? Array(fake.startOrder.reversed()) : fake.startOrder),
+                    "假查询按指定顺序完成")
+            results.append(outcome.samples)
+        }
+        // 期望：开始时间 → 目录顺序 → UUID（独立按目录下标计算，不借用生产比较函数）。
+        let all = replies.values.flatMap { $0 }.map { sample -> (Date, Int, String) in
+            let raw = Self.fetchMetrics.first { HealthMetric(rawValue: $0)!.sampleType == sample.sampleType }!
+            return (sample.startDate, HealthMetric.catalogRank[raw]!, sample.uuid.uuidString)
+        }
+        let expected = all.sorted { ($0.0, $0.1, $0.2) < ($1.0, $1.1, $1.2) }.map(\.2)
+        #expect(results[0].map(\.uuid) == expected)
+        #expect(results[1].map(\.uuid) == expected, "查询逆序完成时，同刻记录的顺序不变")
+        // 写出的文件逐字节相同（UUID 开 / 关）。
+        for includeUUID in [false, true] {
+            let documents = results.map {
+                ExportDocument(samples: $0, device: .init(model: "iPhone", os: "iOS 26.5"),
+                               range: .init(mode: .range, start: nil, end: nil), includeUUID: includeUUID,
+                               exportedAt: Date(timeIntervalSince1970: 1_700_003_600))
+            }
+            #expect(JSONExporter.encode(documents[0]) == JSONExporter.encode(documents[1]))
+        }
+    }
+
+    // MARK: 后台分页（真实 assembleBackgroundPage，指标逆序读取）
+
+    private static func pageSample(_ type: String, at offset: TimeInterval, source: String, uuid: String) -> HealthSample {
+        HealthSample(type: type, category: "x", value: 1, stringValue: nil, unit: "count",
                      start: t0.addingTimeInterval(offset), end: t0.addingTimeInterval(offset + 60),
                      source: source, uuid: uuid)
     }
 
-    /// 每个指标一份查询结果（各自按开始时间排序），模拟并行查询。
-    private static let parts: [[HealthSample]] = [
-        [sample("heartRate", "heart", at: 0, source: "Watch B", uuid: "BBBB"),
-         sample("heartRate", "heart", at: 0, source: "Watch A", uuid: "AAAA"),
-         sample("heartRate", "heart", at: 120, source: "Watch A", uuid: "CCCC")],
-        [sample("stepCount", "activity", at: 0, source: "iPhone", uuid: "ZZZZ"),
-         sample("stepCount", "activity", at: 120, source: "iPhone", uuid: "YYYY")],
-        [sample("futureMetric", "other", at: 0, source: "App", uuid: "0000")],
-        [sample("sleepAnalysis", "sleep", at: 0, source: "Sleep App", uuid: "1111")],
+    /// 按目录顺序排列的各指标结果（组内按开始时间）。
+    private static let pageGroups: [(metric: String, samples: [HealthSample])] = [
+        ("stepCount", [pageSample("stepCount", at: 0, source: "iPhone", uuid: "ZZZZ"),
+                       pageSample("stepCount", at: 120, source: "iPhone", uuid: "YYYY")]),
+        ("heartRate", [pageSample("heartRate", at: 0, source: "Watch B", uuid: "BBBB"),
+                       pageSample("heartRate", at: 0, source: "Watch A", uuid: "AAAA"),
+                       pageSample("heartRate", at: 120, source: "Watch A", uuid: "CCCC")]),
+        ("sleepAnalysis", [pageSample("sleepAnalysis", at: 0, source: "Sleep App", uuid: "1111")]),
     ]
 
-    private static func merged(_ order: [Int]) -> [HealthSample] {
-        order.flatMap { parts[$0] }.sorted(by: HealthSample.exportOrder)
+    private static func page(reversed: Bool) async throws -> [HealthSample] {
+        let groups = reversed ? Array(pageGroups.reversed()) : pageGroups
+        let bySample = Dictionary(uniqueKeysWithValues: groups.map { ($0.metric, $0.samples) })
+        let metrics = groups.map { HealthMetric(rawValue: $0.metric)! }
+        let page = try await HealthKitManager.assembleBackgroundPage(metrics: metrics, limit: 100) { metric, _, _ in
+            let samples = bySample[metric.rawValue] ?? []
+            return HealthKitManager.AnchoredPart(samples: reversed ? samples.reversed() : samples,
+                                                 anchorData: nil, consumed: samples.count, hasMore: false)
+        }
+        return page.outcome.samples
     }
 
-    @Test func sameInstantOrderedByCatalogThenUUID() {
-        let ordered = Self.merged([0, 1, 2, 3]).map(\.uuid)
-        // t0：stepCount（活动）→ heartRate（心脏，按 UUID）→ sleepAnalysis（睡眠）→ 目录外类型殿后；然后 t0+120。
-        #expect(ordered == ["ZZZZ", "AAAA", "BBBB", "1111", "0000", "YYYY", "CCCC"])
+    @Test func backgroundPageOrdersRecordsAndSourcesRegardlessOfReadOrder() async throws {
+        let forward = try await Self.page(reversed: false)
+        let reversed = try await Self.page(reversed: true)
+        let expected = ["ZZZZ", "AAAA", "BBBB", "1111", "YYYY", "CCCC"]
+        #expect(forward.map(\.uuid) == expected)
+        #expect(reversed.map(\.uuid) == expected, "指标逆序读取、组内倒序时，同刻记录顺序不变")
+        for includeUUID in [false, true] {
+            let documents = [forward, reversed].map {
+                ExportDocument(samples: $0, device: .init(model: "iPhone", os: "iOS 26.5"),
+                               range: .init(mode: .incremental, start: nil, end: nil), includeUUID: includeUUID,
+                               exportedAt: Date(timeIntervalSince1970: 1_700_003_600))
+            }
+            #expect(documents[1].sources == ["iPhone", "Watch A", "Watch B", "Sleep App"], "来源表顺序固定")
+            #expect(JSONExporter.encode(documents[0]) == JSONExporter.encode(documents[1]))
+        }
+    }
+}
+
+/// 假查询：等全部查询都已发起，再按发起顺序或逆序逐个完成（间隔 50 ms，保证任务组按这个顺序收到结果）。
+private final class OrderedCompletionEngine: @unchecked Sendable {
+    private let lock = NSLock()
+    private let replies: [String: [HKSample]]
+    private let expectedQueries: Int
+    private let reverse: Bool
+    private var pending: [(identifier: String, completion: HealthQueryEngine.SampleCompletion)] = []
+    private var _completionOrder: [String] = []
+
+    init(replies: [String: [HKSample]], expectedQueries: Int, reverse: Bool) {
+        self.replies = replies
+        self.expectedQueries = expectedQueries
+        self.reverse = reverse
     }
 
-    /// 固定导出时间，查询完成顺序反过来，写出的文件逐字节相同（含来源表与来源下标）；UUID 开关两种都测。
-    @Test(arguments: [false, true])
-    func reversedCompletionOrderWritesIdenticalFile(includeUUID: Bool) async throws {
-        let forward = Self.merged([0, 1, 2, 3])
-        // 完成顺序反过来，且每份结果内部也倒序到达。
-        let reversed = Array([3, 2, 1, 0].flatMap { Self.parts[$0] }.reversed()).sorted(by: HealthSample.exportOrder)
-        let a = try await ExportModel.produceArtifact(samples: forward, device: Self.device, range: Self.range,
-                                                      includeUUID: includeUUID, profile: nil, replacing: nil,
-                                                      exportedAt: Self.exportedAt)
-        defer { try? FileManager.default.removeItem(at: a.fileURL) }
-        let b = try await ExportModel.produceArtifact(samples: reversed, device: Self.device, range: Self.range,
-                                                      includeUUID: includeUUID, profile: nil, replacing: nil,
-                                                      exportedAt: Self.exportedAt)
-        defer { try? FileManager.default.removeItem(at: b.fileURL) }
-        let bytesA = try Data(contentsOf: a.fileURL)
-        let bytesB = try Data(contentsOf: b.fileURL)
-        #expect(bytesA == bytesB)
-        let document = ExportDocument(samples: forward, device: Self.device, range: Self.range,
-                                      includeUUID: includeUUID, exportedAt: Self.exportedAt)
-        #expect(document.sources == ["iPhone", "Watch A", "Watch B", "Sleep App", "App"])
-        #expect(String(decoding: bytesA, as: UTF8.self).contains("AAAA") == includeUUID)
+    var startOrder: [String] { lock.withLock { pending.map { $0.identifier } } }
+    var completionOrder: [String] { lock.withLock { _completionOrder } }
+
+    var engine: HealthQueryEngine {
+        HealthQueryEngine(
+            sampleQuery: { type, _, _, _, completion in
+                self.start(type.identifier, completion)
+                return {}
+            },
+            anchoredQuery: { _, _, _, _, completion in
+                completion(.failure(CancellationError()))
+                return {}
+            })
+    }
+
+    private func start(_ identifier: String, _ completion: @escaping HealthQueryEngine.SampleCompletion) {
+        let ready = lock.withLock { () -> [(identifier: String, completion: HealthQueryEngine.SampleCompletion)]? in
+            pending.append((identifier, completion))
+            return pending.count == expectedQueries ? pending : nil
+        }
+        guard let ready else { return }
+        let order = reverse ? Array(ready.reversed()) : ready
+        DispatchQueue.global().async {
+            for call in order {
+                self.lock.withLock { self._completionOrder.append(call.identifier) }
+                call.completion(.success(self.replies[call.identifier] ?? []))
+                usleep(50_000)
+            }
+        }
     }
 }
 
