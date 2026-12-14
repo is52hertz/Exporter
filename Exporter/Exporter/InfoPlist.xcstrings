@@ -7,13 +7,13 @@
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Used to send your data to the backup address on your local network that you entered in Settings. Exporter does not look for or connect to any other device."
+            "value" : "Used to send your data to the primary or backup address on your local network that you entered in Settings. Exporter does not look for or connect to any other device."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "用于把数据发送到你在设置里填写的局域网备用地址。Exporter 不会查找或连接其他设备。"
+            "value" : "用于把数据发送到你在设置里填写的、位于局域网内的主地址或备用地址。Exporter 不会查找或连接其他设备。"
           }
         }
       }
