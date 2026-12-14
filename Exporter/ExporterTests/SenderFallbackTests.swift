@@ -125,15 +125,18 @@ struct SenderFallbackTests {
         #expect(fixture.hosts == ["primary.test", "backup.test"])
     }
 
-    private static func expectSecureConnectionFailure(_ error: Error, unconfirmed: Bool, backupConfigured: Bool,
+    private static func expectSecureConnectionFailure(_ error: Error, destination: SendReceipt.Destination = .primary,
+                                                      unconfirmed: Bool, backupConfigured: Bool,
                                                       sourceLocation: SourceLocation = #_sourceLocation) {
-        guard case SenderError.secureConnectionFailed(let actualUnconfirmed, let actualBackup) = error else {
+        guard case SenderError.secureConnectionFailed(let actualDestination, let actualUnconfirmed, let actualBackup) = error else {
             Issue.record("Expected secureConnectionFailed, got \(error)", sourceLocation: sourceLocation)
             return
         }
+        #expect(actualDestination == destination, sourceLocation: sourceLocation)
         #expect(actualUnconfirmed == unconfirmed, sourceLocation: sourceLocation)
         #expect(actualBackup == backupConfigured, sourceLocation: sourceLocation)
-        #expect(error.localizedDescription.contains("没有改发备用地址") == backupConfigured, sourceLocation: sourceLocation)
+        #expect(error.localizedDescription.contains("没有改发备用地址") == (destination == .primary && backupConfigured),
+                sourceLocation: sourceLocation)
         #expect(!error.localizedDescription.contains("primary.test"), "文案不带地址", sourceLocation: sourceLocation)
         #expect(!error.localizedDescription.contains("Bearer"), "文案不带凭据", sourceLocation: sourceLocation)
     }

@@ -28,9 +28,13 @@ struct ManualBackupTLSTests {
         #expect(await fixture.transport.hosts == ["primary.example.test"], "备用主机不能收到任何请求")
         #expect(fixture.model.manualSendOutcome?.result == .failure)
         let hasBackup = !backup.isEmpty
+        let expected = hasBackup
+            ? "与主地址的安全连接或证书出错，数据未发送，也没有改发备用地址。请检查主地址的服务器证书。"
+            : "与主地址的安全连接或证书出错，数据未发送。请检查主地址的服务器证书。"
+        #expect(fixture.model.errorMessage == expected)
         #expect(fixture.model.errorMessage
-                == SenderError.secureConnectionFailed(deliveryUnconfirmed: false, backupConfigured: hasBackup).localizedDescription)
-        #expect(fixture.model.errorMessage?.contains("没有改发备用地址") == hasBackup)
+                == SenderError.secureConnectionFailed(destination: .primary, deliveryUnconfirmed: false,
+                                                      backupConfigured: hasBackup).localizedDescription)
         for settings in [fixture.model.settings, try fixture.restartedSettings()] {
             let attempt = try #require(settings.lastSendAttempt)
             #expect(attempt.origin == .manual)
@@ -54,9 +58,13 @@ struct ManualBackupTLSTests {
         #expect(await fixture.transport.hosts == ["primary.example.test"])
         #expect(fixture.model.manualSendOutcome?.result == .deliveryUnconfirmed)
         let hasBackup = !backup.isEmpty
+        let expected = hasBackup
+            ? "与主地址的安全连接或证书出错，没有改发备用地址。发送结果未确认，接收端可能已经收到数据，请确认后再决定是否重发。"
+            : "与主地址的安全连接或证书出错。发送结果未确认，接收端可能已经收到数据，请确认后再决定是否重发。"
+        #expect(fixture.model.errorMessage == expected)
         #expect(fixture.model.errorMessage
-                == SenderError.secureConnectionFailed(deliveryUnconfirmed: true, backupConfigured: hasBackup).localizedDescription)
-        #expect(fixture.model.errorMessage?.contains("没有改发备用地址") == hasBackup)
+                == SenderError.secureConnectionFailed(destination: .primary, deliveryUnconfirmed: true,
+                                                      backupConfigured: hasBackup).localizedDescription)
         for settings in [fixture.model.settings, try fixture.restartedSettings()] {
             let attempt = try #require(settings.lastSendAttempt)
             #expect(attempt.outcome == .deliveryUnconfirmed)
@@ -94,15 +102,83 @@ struct ManualBackupTLSTests {
         #expect(fixture.model.settings.lastSendReceipt?.destination == .backup)
     }
 
-    /// 记录每个请求的主机：主地址按给定错误失败（带「未建立连接」证据），其他主机返回 204。
+    /// 主地址连不上、改发 HTTPS 备用地址后备用自身证书出错（有「未建立连接」证据）：
+    /// 恰好尝试主→备各一次，弹窗点明备用地址证书、不误导查主地址，记录失败与证书原因并保留文件。
+    @Test func backupCertificateFailureAfterFallbackPointsToBackup() async throws {
+        let fixture = try Fixture(primaryFailure: .cannotConnectToHost, backup: "https://backup.example.test/hook",
+                                  backupFailure: .serverCertificateUntrusted, backupEvidence: manualPreconnectEvidence)
+        defer { fixture.cleanUp() }
+
+        await fixture.model.send()
+
+        #expect(await fixture.transport.hosts == ["primary.example.test", "backup.example.test"])
+        #expect(fixture.model.manualSendOutcome?.result == .failure)
+        let message = try #require(fixture.model.errorMessage)
+        #expect(message == "主地址连不上，改发备用地址时安全连接或证书出错，数据未发送。请检查备用地址的服务器证书。")
+        #expect(!message.contains("主地址的服务器证书"))
+        #expect(!message.contains("没有改发备用地址"))
+        #expect(!message.contains("backup.example.test"))
+        #expect(!message.contains("Bearer"))
+        for settings in [fixture.model.settings, try fixture.restartedSettings()] {
+            let attempt = try #require(settings.lastSendAttempt)
+            #expect(attempt.origin == .manual)
+            #expect(attempt.outcome == .failure(httpStatus: nil))
+            #expect(attempt.reason == .secureConnection)
+            #expect(settings.lastSendReceipt == nil)
+            let kept = try #require(settings.recoverableExport)
+            #expect(kept.outcome == .failure)
+            #expect(!kept.hasDeliveryRisk)
+        }
+    }
+
+    /// 主地址连不上、改发 HTTPS 备用地址后备用证书出错且无「未建立连接」证据：
+    /// 恰好尝试主→备各一次，弹窗点明备用接收端、保留未确认与重复风险，文件保留为未确认状态。
+    @Test func unprovenBackupCertificateFailureAfterFallbackStaysUnconfirmedAndPointsToBackup() async throws {
+        let unprovenEvidence = POSTAttemptSummary(metricsReports: [.init(transactions: [
+            .init(fetchType: .networkLoad, completedConnection: true, startedSecureConnection: true)
+        ])])
+        for backupEvidence in [POSTAttemptSummary(), unprovenEvidence] {
+            let fixture = try Fixture(primaryFailure: .cannotConnectToHost, backup: "https://backup.example.test/hook",
+                                      backupFailure: .serverCertificateUntrusted, backupEvidence: backupEvidence)
+            defer { fixture.cleanUp() }
+
+            await fixture.model.send()
+
+            #expect(await fixture.transport.hosts == ["primary.example.test", "backup.example.test"])
+            #expect(fixture.model.manualSendOutcome?.result == .deliveryUnconfirmed)
+            let message = try #require(fixture.model.errorMessage)
+            #expect(message == "主地址连不上，改发备用地址时安全连接或证书出错。发送结果未确认，备用接收端可能已经收到数据，请确认后再决定是否重发。")
+            #expect(!message.contains("主地址的服务器证书"))
+            #expect(!message.contains("没有改发备用地址"))
+            #expect(!message.contains("backup.example.test"))
+            #expect(!message.contains("Bearer"))
+            for settings in [fixture.model.settings, try fixture.restartedSettings()] {
+                let attempt = try #require(settings.lastSendAttempt)
+                #expect(attempt.origin == .manual)
+                #expect(attempt.outcome == .deliveryUnconfirmed)
+                #expect(attempt.reason == .secureConnection)
+                #expect(settings.lastSendReceipt == nil)
+                let kept = try #require(settings.recoverableExport)
+                #expect(kept.outcome == .deliveryUnconfirmed)
+                #expect(kept.hasDeliveryRisk)
+            }
+        }
+    }
+
+    /// 记录每个请求的主机：主地址按给定错误失败（带「未建立连接」证据），备用地址默认 204 或按给定错误失败。
     actor Transport {
         let primaryFailure: URLError.Code
         let evidence: POSTAttemptSummary
+        let backupFailure: URLError.Code?
+        let backupEvidence: POSTAttemptSummary
         private(set) var hosts: [String] = []
 
-        init(primaryFailure: URLError.Code, evidence: POSTAttemptSummary) {
+        init(primaryFailure: URLError.Code, evidence: POSTAttemptSummary,
+             backupFailure: URLError.Code? = nil, backupEvidence: POSTAttemptSummary = POSTAttemptSummary()) {
             self.primaryFailure = primaryFailure
             self.evidence = evidence
+            self.backupFailure = backupFailure
+            self.backupEvidence = backupEvidence
         }
 
         func attempt(_ request: URLRequest) -> POSTOutcome {
@@ -110,6 +186,9 @@ struct ManualBackupTLSTests {
             hosts.append(host)
             if host == "primary.example.test" {
                 return .failure(URLError(primaryFailure), evidence)
+            }
+            if let backupFailure {
+                return .failure(URLError(backupFailure), backupEvidence)
             }
             guard let url = request.url,
                   let response = HTTPURLResponse(url: url, statusCode: 204, httpVersion: nil, headerFields: nil) else {
@@ -137,14 +216,17 @@ struct ManualBackupTLSTests {
         let transport: Transport
 
         init(primaryFailure: URLError.Code, backup: String,
-             evidence: POSTAttemptSummary = manualPreconnectEvidence) throws {
+             evidence: POSTAttemptSummary = manualPreconnectEvidence,
+             backupFailure: URLError.Code? = nil,
+             backupEvidence: POSTAttemptSummary = POSTAttemptSummary()) throws {
             let suite = "ManualBackupTLSTests-\(UUID())"
             let defaults = try #require(UserDefaults(suiteName: suite))
             let fileURL = try ExportFileStore.makeTestExportFile(tag: "ManualBackupTLSTests")
             let settings = AppSettings(defaults: defaults)
             settings.endpoint = "https://primary.example.test/hook"
             settings.backupEndpoint = backup
-            let transport = Transport(primaryFailure: primaryFailure, evidence: evidence)
+            let transport = Transport(primaryFailure: primaryFailure, evidence: evidence,
+                                      backupFailure: backupFailure, backupEvidence: backupEvidence)
             let sender = RoutedFileSender(sender: HTTPSender(endpoint: settings.endpoint, backupEndpoint: settings.backupEndpoint,
                                                              authorizationHeader: "Bearer test"),
                                           transport: transport)

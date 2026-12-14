@@ -56,10 +56,11 @@ nonisolated enum SenderError: LocalizedError {
     case embeddedCredentials
     case invalidBackupEndpoint
     case unconfirmedDelivery
-    /// 主地址 TLS 握手或证书失败，没有最终 HTTP 状态，也没有改发备用地址。只带固定原因，不带系统错误文本或地址。
+    /// TLS 握手或证书失败，没有最终 HTTP 状态。只带固定原因，不带系统错误文本或地址。
+    /// destination：出错的是主地址还是改发后的备用地址，避免备用证书出错时误导去查主地址。
     /// deliveryUnconfirmed：没有「未建立连接」的证据时仍按结果未确认处理（接收端可能已收到，再发可能重复）。
-    /// backupConfigured：当前是否配置了备用地址，用于决定提示里是否注明「没有改发备用地址」。
-    case secureConnectionFailed(deliveryUnconfirmed: Bool, backupConfigured: Bool)
+    /// backupConfigured：主地址出错时是否配置了备用地址，用于决定提示里是否注明「没有改发备用地址」。
+    case secureConnectionFailed(destination: SendReceipt.Destination, deliveryUnconfirmed: Bool, backupConfigured: Bool)
     case interruptedSuccessResponse(Int)
     /// 只带状态码：响应体可能回显查询参数、短凭据、路径或健康数据片段，过滤无法保证安全，一律不保留、不显示。
     case httpStatus(Int)
@@ -78,14 +79,18 @@ nonisolated enum SenderError: LocalizedError {
             return "备用地址无效。请使用 https://；http:// 只能用于局域网地址。"
         case .unconfirmedDelivery:
             return "发送结果未确认。接收端可能已经收到数据，请确认后再决定是否重发。"
-        case .secureConnectionFailed(deliveryUnconfirmed: false, backupConfigured: true):
+        case .secureConnectionFailed(destination: .primary, deliveryUnconfirmed: false, backupConfigured: true):
             return "与主地址的安全连接或证书出错，数据未发送，也没有改发备用地址。请检查主地址的服务器证书。"
-        case .secureConnectionFailed(deliveryUnconfirmed: false, backupConfigured: false):
+        case .secureConnectionFailed(destination: .primary, deliveryUnconfirmed: false, backupConfigured: false):
             return "与主地址的安全连接或证书出错，数据未发送。请检查主地址的服务器证书。"
-        case .secureConnectionFailed(deliveryUnconfirmed: true, backupConfigured: true):
+        case .secureConnectionFailed(destination: .primary, deliveryUnconfirmed: true, backupConfigured: true):
             return "与主地址的安全连接或证书出错，没有改发备用地址。发送结果未确认，接收端可能已经收到数据，请确认后再决定是否重发。"
-        case .secureConnectionFailed(deliveryUnconfirmed: true, backupConfigured: false):
+        case .secureConnectionFailed(destination: .primary, deliveryUnconfirmed: true, backupConfigured: false):
             return "与主地址的安全连接或证书出错。发送结果未确认，接收端可能已经收到数据，请确认后再决定是否重发。"
+        case .secureConnectionFailed(destination: .backup, deliveryUnconfirmed: false, _):
+            return "主地址连不上，改发备用地址时安全连接或证书出错，数据未发送。请检查备用地址的服务器证书。"
+        case .secureConnectionFailed(destination: .backup, deliveryUnconfirmed: true, _):
+            return "主地址连不上，改发备用地址时安全连接或证书出错。发送结果未确认，备用接收端可能已经收到数据，请确认后再决定是否重发。"
         case .interruptedSuccessResponse(let code):
             return "服务器返回 \(code)，但响应未接收完整。请在接收端确认后再决定是否重发。"
         case .httpStatus(let code):
@@ -355,7 +360,8 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
                 if Task.isCancelled || error is CancellationError || code == .cancelled { throw CancellationError() }
                 // 证书 / TLS 失败带固定原因报给用户，不是改发备用地址的理由。
                 if Self.isTLSError(error) {
-                    throw SenderError.secureConnectionFailed(deliveryUnconfirmed: false, backupConfigured: backupConfigured)
+                    throw SenderError.secureConnectionFailed(destination: destination, deliveryUnconfirmed: false,
+                                                             backupConfigured: backupConfigured)
                 }
                 if Self.isConnectError(error) { throw error }
             }
@@ -363,7 +369,8 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
             if code == .appTransportSecurityRequiresSecureConnection && !evidence.observedHTTP { throw error }
             // 没有证据：仍是结果未确认（保留重复风险提示），同时带上安全连接 / 证书错误的原因。
             if Self.isTLSError(error) {
-                throw SenderError.secureConnectionFailed(deliveryUnconfirmed: true, backupConfigured: backupConfigured)
+                throw SenderError.secureConnectionFailed(destination: destination, deliveryUnconfirmed: true,
+                                                         backupConfigured: backupConfigured)
             }
             throw SenderError.unconfirmedDelivery
         }

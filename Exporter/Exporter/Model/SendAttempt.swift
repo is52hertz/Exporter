@@ -25,7 +25,7 @@ nonisolated struct SendAttempt: Codable, Equatable, Sendable {
             switch error as? SenderError {
             case .missingEndpoint?, .invalidURL(_)?, .insecureScheme(_)?, .embeddedCredentials?, .invalidBackupEndpoint?:
                 return nil
-            case .unconfirmedDelivery?, .interruptedSuccessResponse(_)?, .secureConnectionFailed(deliveryUnconfirmed: true, _)?:
+            case .unconfirmedDelivery?, .interruptedSuccessResponse(_)?, .secureConnectionFailed(_, deliveryUnconfirmed: true, _)?:
                 self = .deliveryUnconfirmed
             case .httpStatus(let code)?:
                 self = .failure(httpStatus: code)
