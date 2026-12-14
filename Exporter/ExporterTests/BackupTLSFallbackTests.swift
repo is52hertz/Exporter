@@ -18,7 +18,7 @@ let manualPreconnectEvidence = POSTAttemptSummary(metricsReports: [.init(transac
 /// 手动发送（预览里「发送到 API」，从文件上传）：真实 HTTPSender 路由，只替换传输层。
 @MainActor
 struct ManualBackupTLSTests {
-    @Test(arguments: primaryTLSFailureCodes, ["https://backup.example.test/hook", "http://192.168.1.9/hook"])
+    @Test(arguments: primaryTLSFailureCodes, ["", "https://backup.example.test/hook", "http://192.168.1.9/hook"])
     func certificateFailureOnPrimaryNeverReachesBackupAndIsShown(_ code: URLError.Code, backup: String) async throws {
         let fixture = try Fixture(primaryFailure: code, backup: backup)
         defer { fixture.cleanUp() }
@@ -27,8 +27,10 @@ struct ManualBackupTLSTests {
 
         #expect(await fixture.transport.hosts == ["primary.example.test"], "备用主机不能收到任何请求")
         #expect(fixture.model.manualSendOutcome?.result == .failure)
+        let hasBackup = !backup.isEmpty
         #expect(fixture.model.errorMessage
-                == SenderError.secureConnectionFailed(deliveryUnconfirmed: false).localizedDescription)
+                == SenderError.secureConnectionFailed(deliveryUnconfirmed: false, backupConfigured: hasBackup).localizedDescription)
+        #expect(fixture.model.errorMessage?.contains("没有改发备用地址") == hasBackup)
         for settings in [fixture.model.settings, try fixture.restartedSettings()] {
             let attempt = try #require(settings.lastSendAttempt)
             #expect(attempt.origin == .manual)
@@ -39,20 +41,22 @@ struct ManualBackupTLSTests {
     }
 
     /// 没有「未建立连接」证据的证书失败：仍是结果未确认（提示可能重复），同时显示证书原因；不改发。
-    @Test(arguments: primaryTLSFailureCodes)
-    func unprovenCertificateFailureStaysUnconfirmedWithReason(_ code: URLError.Code) async throws {
+    @Test(arguments: primaryTLSFailureCodes, ["", "http://192.168.1.9/hook"])
+    func unprovenCertificateFailureStaysUnconfirmedWithReason(_ code: URLError.Code, backup: String) async throws {
         let evidence = POSTAttemptSummary(metricsReports: [.init(transactions: [
             .init(fetchType: .networkLoad, completedConnection: true, startedSecureConnection: true)
         ])])
-        let fixture = try Fixture(primaryFailure: code, backup: "http://192.168.1.9/hook", evidence: evidence)
+        let fixture = try Fixture(primaryFailure: code, backup: backup, evidence: evidence)
         defer { fixture.cleanUp() }
 
         await fixture.model.send()
 
         #expect(await fixture.transport.hosts == ["primary.example.test"])
         #expect(fixture.model.manualSendOutcome?.result == .deliveryUnconfirmed)
+        let hasBackup = !backup.isEmpty
         #expect(fixture.model.errorMessage
-                == SenderError.secureConnectionFailed(deliveryUnconfirmed: true).localizedDescription)
+                == SenderError.secureConnectionFailed(deliveryUnconfirmed: true, backupConfigured: hasBackup).localizedDescription)
+        #expect(fixture.model.errorMessage?.contains("没有改发备用地址") == hasBackup)
         for settings in [fixture.model.settings, try fixture.restartedSettings()] {
             let attempt = try #require(settings.lastSendAttempt)
             #expect(attempt.outcome == .deliveryUnconfirmed)

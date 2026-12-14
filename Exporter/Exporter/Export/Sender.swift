@@ -58,7 +58,8 @@ nonisolated enum SenderError: LocalizedError {
     case unconfirmedDelivery
     /// 主地址 TLS 握手或证书失败，没有最终 HTTP 状态，也没有改发备用地址。只带固定原因，不带系统错误文本或地址。
     /// deliveryUnconfirmed：没有「未建立连接」的证据时仍按结果未确认处理（接收端可能已收到，再发可能重复）。
-    case secureConnectionFailed(deliveryUnconfirmed: Bool)
+    /// backupConfigured：当前是否配置了备用地址，用于决定提示里是否注明「没有改发备用地址」。
+    case secureConnectionFailed(deliveryUnconfirmed: Bool, backupConfigured: Bool)
     case interruptedSuccessResponse(Int)
     /// 只带状态码：响应体可能回显查询参数、短凭据、路径或健康数据片段，过滤无法保证安全，一律不保留、不显示。
     case httpStatus(Int)
@@ -77,10 +78,14 @@ nonisolated enum SenderError: LocalizedError {
             return "备用地址无效。请使用 https://；http:// 只能用于局域网地址。"
         case .unconfirmedDelivery:
             return "发送结果未确认。接收端可能已经收到数据，请确认后再决定是否重发。"
-        case .secureConnectionFailed(deliveryUnconfirmed: false):
-            return "无法与主地址建立安全连接（TLS / 证书错误），数据未发送，也没有改发备用地址。请检查主地址的服务器证书。"
-        case .secureConnectionFailed(deliveryUnconfirmed: true):
-            return "无法与主地址建立安全连接（TLS / 证书错误），没有改发备用地址。发送结果未确认，接收端可能已经收到数据，请确认后再决定是否重发。"
+        case .secureConnectionFailed(deliveryUnconfirmed: false, backupConfigured: true):
+            return "与主地址的安全连接或证书出错，数据未发送，也没有改发备用地址。请检查主地址的服务器证书。"
+        case .secureConnectionFailed(deliveryUnconfirmed: false, backupConfigured: false):
+            return "与主地址的安全连接或证书出错，数据未发送。请检查主地址的服务器证书。"
+        case .secureConnectionFailed(deliveryUnconfirmed: true, backupConfigured: true):
+            return "与主地址的安全连接或证书出错，没有改发备用地址。发送结果未确认，接收端可能已经收到数据，请确认后再决定是否重发。"
+        case .secureConnectionFailed(deliveryUnconfirmed: true, backupConfigured: false):
+            return "与主地址的安全连接或证书出错。发送结果未确认，接收端可能已经收到数据，请确认后再决定是否重发。"
         case .interruptedSuccessResponse(let code):
             return "服务器返回 \(code)，但响应未接收完整。请在接收端确认后再决定是否重发。"
         case .httpStatus(let code):
@@ -277,9 +282,9 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
             try Task.checkCancellation()
             attemptObserver?(.backup)
             let backupOutcome = await attempt(request(for: backupURL, body: body), body, backupSession)
-            return try Self.finish(backupOutcome, at: backupURL, destination: .backup)
+            return try Self.finish(backupOutcome, at: backupURL, destination: .backup, backupConfigured: false)
         }
-        return try Self.finish(primaryOutcome, at: primary, destination: .primary)
+        return try Self.finish(primaryOutcome, at: primary, destination: .primary, backupConfigured: backupURL != nil)
     }
 
     private func request(for url: URL, body: UploadBody, shortIdleTimeout: Bool = false) -> URLRequest {
@@ -328,7 +333,8 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
         }
     }
 
-    private static func finish(_ outcome: POSTOutcome, at url: URL, destination: SendReceipt.Destination) throws -> SendReceipt {
+    private static func finish(_ outcome: POSTOutcome, at url: URL, destination: SendReceipt.Destination,
+                               backupConfigured: Bool) throws -> SendReceipt {
         switch outcome {
         case .notStarted:
             throw CancellationError()
@@ -348,13 +354,17 @@ nonisolated struct HTTPSender: ExportSender, ExportFileSender {
             if evidence.provesNeverConnected {
                 if Task.isCancelled || error is CancellationError || code == .cancelled { throw CancellationError() }
                 // 证书 / TLS 失败带固定原因报给用户，不是改发备用地址的理由。
-                if Self.isTLSError(error) { throw SenderError.secureConnectionFailed(deliveryUnconfirmed: false) }
+                if Self.isTLSError(error) {
+                    throw SenderError.secureConnectionFailed(deliveryUnconfirmed: false, backupConfigured: backupConfigured)
+                }
                 if Self.isConnectError(error) { throw error }
             }
             // ATS is a local platform policy denial, not a connection failure or a retry reason.
             if code == .appTransportSecurityRequiresSecureConnection && !evidence.observedHTTP { throw error }
             // 没有证据：仍是结果未确认（保留重复风险提示），同时带上安全连接 / 证书错误的原因。
-            if Self.isTLSError(error) { throw SenderError.secureConnectionFailed(deliveryUnconfirmed: true) }
+            if Self.isTLSError(error) {
+                throw SenderError.secureConnectionFailed(deliveryUnconfirmed: true, backupConfigured: backupConfigured)
+            }
             throw SenderError.unconfirmedDelivery
         }
     }

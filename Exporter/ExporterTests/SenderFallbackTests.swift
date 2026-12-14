@@ -26,14 +26,14 @@ struct SenderFallbackTests {
     }
 
     /// 主地址证书 / TLS 失败：即使有「未建立连接」的证据、备用地址有效，也只尝试主地址一次，带固定原因报为失败。
-    @Test(arguments: primaryTLSFailureCodes, ["https://backup.test/hook", "http://192.168.1.9/hook", "http://mac-mini.local/hook"])
+    @Test(arguments: primaryTLSFailureCodes, ["", "https://backup.test/hook", "http://192.168.1.9/hook", "http://mac-mini.local/hook"])
     func primaryTLSFailureNeverSendsToBackup(_ code: URLError.Code, backupEndpoint: String) async {
         let fixture = Fixture(backupEndpoint: backupEndpoint, primaryFailure: code, summary: Self.preHTTP)
         do {
             _ = try await fixture.send()
             Issue.record("A certificate failure on the primary must fail, not switch")
         } catch {
-            Self.expectSecureConnectionFailure(error, unconfirmed: false)
+            Self.expectSecureConnectionFailure(error, unconfirmed: false, backupConfigured: !backupEndpoint.isEmpty)
         }
         #expect(fixture.hosts == ["primary.test"], "备用主机不能收到任何请求")
     }
@@ -54,7 +54,7 @@ struct SenderFallbackTests {
             }
             Issue.record("A certificate failure on the primary must fail, not switch")
         } catch {
-            Self.expectSecureConnectionFailure(error, unconfirmed: false)
+            Self.expectSecureConnectionFailure(error, unconfirmed: false, backupConfigured: true)
         }
         #expect(fixture.hosts == ["primary.test"])
     }
@@ -73,7 +73,7 @@ struct SenderFallbackTests {
                 _ = try await fixture.send()
                 Issue.record("Expected an unconfirmed secure-connection failure")
             } catch {
-                Self.expectSecureConnectionFailure(error, unconfirmed: true)
+                Self.expectSecureConnectionFailure(error, unconfirmed: true, backupConfigured: !backupEndpoint.isEmpty)
                 #expect(SendAttempt.Outcome(sendError: error) == .deliveryUnconfirmed, "未确认不能丢")
                 #expect(SendAttempt.Reason(sendError: error) == .secureConnection)
             }
@@ -125,14 +125,17 @@ struct SenderFallbackTests {
         #expect(fixture.hosts == ["primary.test", "backup.test"])
     }
 
-    private static func expectSecureConnectionFailure(_ error: Error, unconfirmed: Bool,
+    private static func expectSecureConnectionFailure(_ error: Error, unconfirmed: Bool, backupConfigured: Bool,
                                                       sourceLocation: SourceLocation = #_sourceLocation) {
-        guard case SenderError.secureConnectionFailed(let actual) = error else {
+        guard case SenderError.secureConnectionFailed(let actualUnconfirmed, let actualBackup) = error else {
             Issue.record("Expected secureConnectionFailed, got \(error)", sourceLocation: sourceLocation)
             return
         }
-        #expect(actual == unconfirmed, sourceLocation: sourceLocation)
+        #expect(actualUnconfirmed == unconfirmed, sourceLocation: sourceLocation)
+        #expect(actualBackup == backupConfigured, sourceLocation: sourceLocation)
+        #expect(error.localizedDescription.contains("没有改发备用地址") == backupConfigured, sourceLocation: sourceLocation)
         #expect(!error.localizedDescription.contains("primary.test"), "文案不带地址", sourceLocation: sourceLocation)
+        #expect(!error.localizedDescription.contains("Bearer"), "文案不带凭据", sourceLocation: sourceLocation)
     }
 
     @Test func primaryKeepsItsProxyAndHTTPBackupUsesSeparateDirectSession() async throws {

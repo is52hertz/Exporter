@@ -171,11 +171,13 @@ use it only on a network you trust. For `.local` names, Exporter relies on the d
 resolution and routing; the name itself does not authenticate the receiver. Try a manual send on
 your local network first and allow local network access if iOS asks. The app only switches to the
 backup if the primary could not be reached at all (connection failure, timeout before connecting,
-host not found) and it can confirm no request reached the primary. A TLS or certificate failure
-on the primary, or any failure after its secure handshake has started, is reported as an error and
-never sent to the backup; certificate errors are named as such in the alert and in the last-send line. It never follows redirects or
-switches after an HTTP response. If the result is unconfirmed, check the receiver before resending. No
-private APIs or arbitrary code execution.
+host not found) and it can confirm no request reached the primary. Explicit TLS or certificate errors
+on the primary — as well as failures where URLSession reports that a TLS handshake already started —
+are reported as errors and never sent to the backup, with certificate errors named in the alert and in
+the last-send line. Known boundary: a TLS handshake that stalls mid-way with empty transaction metrics
+surfaces as a plain timeout and will still fall back to the backup address (including a plaintext LAN
+HTTP backup). It never follows redirects or switches after an HTTP response. If the result is
+unconfirmed, check the receiver before resending. No private APIs or arbitrary code execution.
 
 ---
 
