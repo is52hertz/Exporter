@@ -2,10 +2,11 @@ import Foundation
 import Testing
 @testable import Exporter
 
-/// 「样本包含 UUID」默认开：没有存储值时为开；显式存过的开 / 关原样保留。
+/// 「样本包含 UUID」默认开：没有存储值时为开；旧版本存下的关在升级后一次性改为开，之后存的开 / 关原样保留。
 @MainActor
 struct UUIDDefaultTests {
     private static let key = "settings.includeUUID"
+    private static let migrationKey = "settings.includeUUIDMigration.v1"
 
     @Test func defaultsToOnWhenNothingIsStored() throws {
         try withDefaults { defaults in
@@ -14,18 +15,67 @@ struct UUIDDefaultTests {
             #expect(settings.includeUUID)
             #expect(settings.makeSettingsDraft().includeUUID, "设置页草稿也显示为开")
             #expect(defaults.object(forKey: Self.key) == nil, "启动读取默认值时不写入存储值")
+            #expect(defaults.bool(forKey: Self.migrationKey), "没有存储值也记下已迁移")
             #expect(AppSettings(defaults: defaults).includeUUID)
+            #expect(defaults.object(forKey: Self.key) == nil)
         }
     }
 
+    /// 迁移之后存下的值（开或关）原样保留。
     @Test(arguments: [false, true])
     func explicitlyStoredValueIsKept(_ stored: Bool) throws {
         try withDefaults { defaults in
+            defaults.set(true, forKey: Self.migrationKey)
             defaults.set(stored, forKey: Self.key)
             let settings = AppSettings(defaults: defaults)
             #expect(settings.includeUUID == stored)
             #expect(defaults.object(forKey: Self.key) as? Bool == stored, "不覆盖已存的值")
             #expect(AppSettings(defaults: defaults).includeUUID == stored)
+        }
+    }
+
+    /// 旧版本存下的关（没有迁移标记）：升级后首次启动改为开并记标记；第二次启动不再迁移。
+    @Test func upgradeFromStoredOffTurnsOnOnce() throws {
+        try withDefaults { defaults in
+            defaults.set(false, forKey: Self.key)
+            #expect(defaults.object(forKey: Self.migrationKey) == nil)
+
+            let upgraded = AppSettings(defaults: defaults)
+            #expect(upgraded.includeUUID)
+            #expect(defaults.object(forKey: Self.key) as? Bool == true)
+            #expect(defaults.bool(forKey: Self.migrationKey))
+
+            // 迁移后用户关掉：重启（同一存储的新实例）不再迁移，保持关。
+            upgraded.includeUUID = false
+            let relaunched = AppSettings(defaults: defaults)
+            #expect(!relaunched.includeUUID)
+            #expect(!AppSettings(defaults: defaults).includeUUID, "之后每次启动都保持关")
+            #expect(defaults.object(forKey: Self.key) as? Bool == false)
+        }
+    }
+
+    /// 已是开、没有标记：不改值，只记标记。
+    @Test func upgradeFromStoredOnOnlyMarksMigrated() throws {
+        try withDefaults { defaults in
+            defaults.set(true, forKey: Self.key)
+            #expect(AppSettings(defaults: defaults).includeUUID)
+            #expect(defaults.object(forKey: Self.key) as? Bool == true)
+            #expect(defaults.bool(forKey: Self.migrationKey))
+        }
+    }
+
+    /// 后台启动：与前台一样先构造设置，再由 BackgroundDelivery 读取推送配置——读到的是迁移后的值。
+    @Test func backgroundLaunchReadsTheMigratedValue() throws {
+        try withDefaults { defaults in
+            defaults.set(false, forKey: Self.key)
+            defaults.set(true, forKey: "settings.backgroundPushEnabled")
+            defaults.set(["stepCount"], forKey: "settings.selectedMetrics")
+            let settings = AppSettings(defaults: defaults)
+            #expect(settings.applyEndpointDraftSynchronously(.init(endpoint: "https://receiver.example.test/hook",
+                                                                    backupEndpoint: "", authorizationHeader: "")))
+            let configuration = BackgroundDelivery(settings: settings, health: HealthKitManager()).currentConfiguration()
+            #expect(configuration?.includeUUID == true)
+            #expect(defaults.bool(forKey: Self.migrationKey))
         }
     }
 

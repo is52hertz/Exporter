@@ -122,7 +122,8 @@ deduplicated into an index table.
 - Special types carry extra columns — e.g. a `workout` adds `kcal`/`distanceKm`, an `ecg` adds
   `avgBPM`/`samplingHz`. Output ordering is deterministic and pinned by unit tests.
 - By default every row ends with the sample's HealthKit `uuid` (last column, after any extra columns),
-  so receivers can deduplicate on it. Turn off "Include UUID" in Settings to omit the column.
+  so receivers can deduplicate on it. Turn off "Include UUID" in Settings to omit the column. If an
+  earlier version had it off, it is turned on once after upgrading; if you turn it off again, it stays off.
 
 ---
 

@@ -126,7 +126,7 @@ ExporterTests/                 单测（Swift Testing），查询走注入的假
   - `medicationDoseEvent`：value=记录状态（taken/skipped/…），+`concept`/`dose`/`doseUnit`
 - 省略约定：对象可选键缺省不写；row 单元格仅在附加列缺测时为 `null`（定宽行）。
 - `profile`：个人特征（characteristics），无任何已授权项时整体省略。
-- 设置「样本包含 UUID」开启时，`columns` 末尾追加 `"uuid"`（接收端精确去重用；**默认开**：没有存储值的新安装 / 从未保存过此项的用户为开，已显式存过的开或关原样保留，见 §6）。
+- 设置「样本包含 UUID」开启时，`columns` 末尾追加 `"uuid"`（接收端精确去重用；**默认开**：没有存储值时为开，旧版本存下的关在升级后一次性改为开，之后存的开或关原样保留，见 §6）。
 - metrics 按 `HealthMetric.registered` 顺序、组内按 start 升序；开始时间相同的样本先按目录顺序、再按样本 UUID 排（关闭 UUID 输出也在内部这样排），同一批输入或同一页内行序和来源下标稳定，不承诺后台跨页全局有序。单测锁定。
 - 历史：v1（逐条对象数组）→ v2（分组紧凑行，commit `3db83a4`）→ v3（全量目录 + profile + extraColumns）。无线上接收端兼容包袱。
 
@@ -173,7 +173,7 @@ ExporterTests/                 单测（Swift Testing），查询走注入的假
 - **授权状态不可知**：HealthKit 不暴露读权限具体状态、对拒绝读取静默返回空且不报错 → 无法区分「未授权」与「确实无数据」。因此探测只能正向确认（读到=有数据/已授权），UI 一律保守措辞。
 - **加载 ≠ 结束、查询出错不猜权限**（15）：每个分类的探测有「加载中 / 已结束」两态（`ExportModel.probeStates`），查询返回前不显示「无数据或未授权」；探测结果三态（`HealthKitManager.LatestProbe`：有日期 / 空或明确授权错误 / 其他错误 →「未能读取」）。每轮探测带代次标识，迟到的旧结果丢弃；所有待刷新的指标共用一个 12 项有界窗口，新一轮开始时旧一轮排队的不再派发、在途的经 `runOnce` 停止（停止不记成「未能读取」）。App 从后台回到前台（如去系统设置改了权限）时，在第一次挂起前一步完成：作废旧轮、清掉展开分类的旧日期并登记本轮加载中，其他已探测分类作废、再展开时重查；之后授权状态查询与探测互不等待，被更新一轮作废的旧轮既不能写回，也不会再开新一轮。读取时被跳过的指标（未授权，或逐对象类型的任何查询错误）在首页提示与预览摘要里都标「未能读取」，不说「未授权」。
 - **备用地址回退规则**（05）：只有主地址在接受任何请求字节之前就不可达（`timedOut`、`cannotConnectToHost`、`cannotFindHost`、`dnsLookupFailed`、`notConnectedToInternet`，`HTTPSender.isConnectError`），且传输证据证明没有请求到达主地址（`provesNeverConnected`）时，才改发备用地址。主地址的 TLS / 证书错误（`secureConnectionFailed`、`serverCertificate*`、`clientCertificate*`，`HTTPSender.isTLSError`）**不改发**：有同样证据时原样报出系统错误（手动走错误弹窗，后台记为发送失败、计入未确认通知），没有证据时按结果未确认处理。备用地址 http 仅限局域网 IP 与 `.local`、拒绝重定向、结果不确定不切换，手动与后台一致。
-- **样本 UUID 默认开**（12）：`AppSettings.includeUUID` 在 `settings.includeUUID` 没有存储值时取 `AppSettings.includeUUIDDefault`（true），启动读取时不回写；已存的开 / 关原样保留。注意：旧版本里点过设置页「完成」的用户已存下当时的值（多为关），会保持关。开关保留，可随时关闭。
+- **样本 UUID 默认开**（12）：`AppSettings.includeUUID` 在 `settings.includeUUID` 没有存储值时取 `AppSettings.includeUUIDDefault`（true），启动读取时不回写。一次性迁移 `AppSettings.migrateIncludeUUIDIfNeeded`（标记 `settings.includeUUIDMigration.v1`）在 `AppSettings.init` 最先执行（前台和后台启动都先构造设置，早于任何导出 / 后台推送读取）：没有标记时，存的是关就改为开，然后写标记（没有存储值或已是开时只写标记）；先写值后写标记，中途退出会重做，结果相同。有标记后不再迁移，用户之后关掉会一直保持关，以后升级也不变。开关保留，可随时关闭。
 - **钥匙串保存地址与鉴权**（02）：主/备用地址与 Authorization 头作为一条记录存钥匙串（见 §3 `EndpointRecordStore`），读不出时停止发送，不退回无鉴权或旧地址。
 - **后台增量推送**（第一、二批）：默认关闭；设置页里打开开关后只有点「完成」才生效，点「取消」或下滑关闭不会开启，关闭立即生效。只推送所选的常规样本（逐对象授权类型除外）。`HKObserverQuery` + 后台投递唤醒后，每页最多 5000 条（`HealthKitManager.backgroundPageSize`），整轮从观察回调起 25 秒内收尾（`BackgroundPush.roundDeadline`）。后台进度与手动导出进度分开保存（`backgroundAnchor` 前缀），一页收到完整成功响应后才提交该页进度；读不出健康数据时进度保留、之后重试，首页单独显示后台读取状态。可选本机通知（默认关闭；连续两批未确认送达时提醒，可选成功也提醒），不显示具体地址；同一 identifier 的撤回 / 添加经 `NoticeLane` 按顺序执行。
 - **首次增量 = 全部历史**：用户选择**不加硬上限**，靠确认弹层告知；`fetch(maxLookback:)` 留参数活口，本轮未接 UI。

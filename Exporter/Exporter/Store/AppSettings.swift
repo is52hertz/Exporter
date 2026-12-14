@@ -559,8 +559,20 @@ final class AppSettings {
     }
 
     /// 导出 JSON 是否包含每条样本的 HealthKit UUID（用于接收端精确去重；会增大文件）。
-    /// 默认开：没有存储值（新安装、从未保存过此项）时为开；已显式存过的值（含关）原样保留。
+    /// 默认开：没有存储值（新安装、从未保存过此项）时为开。旧版本存下的关在升级后由一次性迁移改为开，
+    /// 之后存下的值（含关）原样保留。
     nonisolated static let includeUUIDDefault = true
+
+    /// 一次性迁移（v1）：升级后首次启动时，把旧版本存下的「关」改为开，然后记下已迁移。
+    /// 没有存储值或已是开时也只记标记。只执行一次：之后用户再关掉会一直保持关，以后升级也不再改。
+    /// 先写值、后写标记：两次写入之间进程退出时，下次启动重做一遍，结果相同。
+    static func migrateIncludeUUIDIfNeeded(in defaults: UserDefaults) {
+        guard !defaults.bool(forKey: Keys.includeUUIDMigrationV1) else { return }
+        if defaults.object(forKey: Keys.includeUUID) as? Bool == false {
+            defaults.set(true, forKey: Keys.includeUUID)
+        }
+        defaults.set(true, forKey: Keys.includeUUIDMigrationV1)
+    }
 
     var includeUUID: Bool {
         didSet {
@@ -585,6 +597,8 @@ final class AppSettings {
     }
 
     init(defaults: UserDefaults, endpointStore: any EndpointRecordStore) {
+        // 最先执行：前台和后台启动都先构造设置，导出与后台推送读到的已是迁移后的值。
+        Self.migrateIncludeUUIDIfNeeded(in: defaults)
         self.defaults = defaults
         self.endpointStore = endpointStore
         self.endpointVault = EndpointRecordVault(store: endpointStore)
@@ -739,6 +753,7 @@ final class AppSettings {
         static let lastSyncDate = "settings.lastSyncDate"
         static let thresholdDays = "settings.thresholdDays"
         static let includeUUID = "settings.includeUUID"
+        static let includeUUIDMigrationV1 = "settings.includeUUIDMigration.v1"
         static let hasRequestedAuth = "settings.hasRequestedAuthorization"
     }
 }
