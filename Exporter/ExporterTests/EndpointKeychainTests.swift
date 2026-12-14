@@ -702,8 +702,7 @@ struct EndpointKeychainTests {
 
             // 关闭 A，完成另一次导出并打开 B。
             model.showPreview = false
-            let fileB = FileManager.default.temporaryDirectory.appendingPathComponent("EndpointKeychainTests-B-\(UUID()).json")
-            try Data("{\"b\":1}".utf8).write(to: fileB, options: .atomic)
+            let fileB = try ExportFileStore.makeTestExportFile(Data("{\"b\":1}".utf8), tag: "EndpointKeychainTests-B")
             defer { try? FileManager.default.removeItem(at: fileB) }
             model.exportFileURL = fileB
             model.sampleCount = 2
@@ -1042,12 +1041,12 @@ struct EndpointKeychainTests {
         try await body(defaults, InMemoryEndpointRecordStore())
     }
 
-    private nonisolated final class RecordingSender: ExportSender, @unchecked Sendable {
+    private nonisolated final class RecordingSender: ExportFileSender, @unchecked Sendable {
         private let lock = NSLock()
         private var calls = 0
         var count: Int { lock.withLock { calls } }
 
-        func send(_ data: Data) async throws -> SendReceipt {
+        func send(fileAt url: URL) async throws -> SendReceipt {
             lock.withLock { calls += 1 }
             return SendReceipt(destination: .primary, host: "receiver.example.test")
         }
@@ -1058,9 +1057,8 @@ struct EndpointKeychainTests {
         let fileURL: URL
         let model: ExportModel
 
-        init(settings: AppSettings, sender: any ExportSender) throws {
-            fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("EndpointKeychainTests-\(UUID()).json")
-            try Data("{}".utf8).write(to: fileURL, options: .atomic)
+        init(settings: AppSettings, sender: any ExportFileSender) throws {
+            fileURL = try ExportFileStore.makeTestExportFile(tag: "EndpointKeychainTests")
             model = ExportModel(settings: settings, health: HealthKitManager(), manualSender: sender)
             model.exportFileURL = fileURL
             model.sampleCount = 1

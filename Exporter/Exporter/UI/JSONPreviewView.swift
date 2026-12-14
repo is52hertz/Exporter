@@ -39,11 +39,6 @@ struct JSONPreviewView: View {
             }
             .navigationTitle("\(model.sampleCount) 条样本")
             .navigationBarTitleDisplayMode(.inline)
-            .alert("发送提示", isPresented: errorPresented) {
-                Button("好", role: .cancel) {}
-            } message: {
-                Text(model.errorMessage ?? "")
-            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { model.showPreview = false }
@@ -62,6 +57,25 @@ struct JSONPreviewView: View {
                     }
                 }
             }
+            // 发送期间内容和工具栏照旧不可操作；提示框放在禁用范围之外，结束后一定能点「好」关闭。
+            .disabled(model.isWorking)
+            .alert("发送提示", isPresented: errorPresented) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(model.errorMessage ?? "")
+            }
+            // 重发保留的文件、地址与原发送时不同或原发送地址未知：用户点「确认发送」才发（发送时再核对一遍）。
+            .alert(RecoveryCopy.confirmTitle(originalKnown: model.pendingAddressChange?.original != nil),
+                   isPresented: addressChangePresented, presenting: model.pendingAddressChange) { change in
+                Button(RecoveryCopy.cancelButton, role: .cancel) { model.pendingAddressChange = nil }
+                Button(RecoveryCopy.confirmButton) {
+                    model.pendingAddressChange = nil
+                    Task { await model.send(confirmingAddressChange: change) }
+                }
+            } message: { change in
+                Text(verbatim: RecoveryCopy.confirmMessage(original: change.original, current: change.current,
+                                                           kept: model.settings.recoverableExport))
+            }
         }
         .sensoryFeedback(trigger: model.manualSendOutcome?.id) { _, current in
             guard let outcome = visibleOutcome(id: current) else { return nil }
@@ -77,6 +91,17 @@ struct JSONPreviewView: View {
             message.locale = locale
             AccessibilityNotification.Announcement(String(localized: message)).post()
         }
+        // 重新打开的保留文件在当前地址读不出时不能发（按钮不可点）：打开时、回到前台时再读一次钥匙串。
+        .task(id: TaskKey(recoverable: model.isPreviewingRecoverableExport, active: scenePhase == .active)) {
+            guard model.isPreviewingRecoverableExport, scenePhase == .active,
+                  model.settings.isEndpointRecordUnavailable else { return }
+            await model.settings.reloadEndpointRecordIfNeeded()
+        }
+    }
+
+    private struct TaskKey: Equatable {
+        let recoverable: Bool
+        let active: Bool
     }
 
     private var sendButton: some View {
@@ -101,29 +126,65 @@ struct JSONPreviewView: View {
             .frame(maxWidth: .infinity)
         }
         .buttonStyle(.glassProminent)
-        .disabled(!model.settings.hasEndpoint || model.isWorking)
+        .disabled(!model.settings.hasEndpoint || model.isWorking || model.isRecoverableSendBlocked)
         .accessibilityIdentifier("preview.sendButton")
     }
 
     @ViewBuilder
     private var sendFeedback: some View {
-        if let outcome = model.manualSendOutcome {
-            let feedback = feedback(for: outcome.result)
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Image(systemName: feedback.symbol)
-                    .foregroundStyle(feedback.color)
-                    .accessibilityHidden(true)
-                Text(feedback.message)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(nil)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier(feedback.identifier)
+        let kept = model.recoverableExport(for: model.exportFileURL)
+        let addressLines = model.previewAddressLines
+        if model.manualSendOutcome != nil || kept != nil {
+            VStack(alignment: .leading, spacing: 4) {
+                if let outcome = model.manualSendOutcome {
+                    let feedback = feedback(for: outcome.result)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: feedback.symbol)
+                            .foregroundStyle(feedback.color)
+                            .accessibilityHidden(true)
+                        Text(feedback.message)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier(feedback.identifier)
+                    }
+                    // 本次明确失败，但这份文件之前曾未确认送达：新失败不遮掉旧的重复风险。
+                    if outcome.result == .failure, let kept, kept.hasDeliveryRisk {
+                        footnote(RecoveryCopy.priorRiskLine(kept), identifier: "preview.priorDeliveryRisk")
+                    }
+                    // 已导出 ≠ 已送达：只有确实为这份文件留下了待恢复记录时才说文件已保留。
+                    if outcome.fileKept {
+                        footnote(RecoveryCopy.fileKept, identifier: "preview.fileKept")
+                    }
+                } else if let kept {
+                    // 重新打开的保留文件：文件状态。
+                    footnote(RecoveryCopy.reopenedStatus(kept), identifier: "preview.recoveredFile")
+                }
+                // 仍有待恢复标记时，两种情况都显示本次会发到哪里（按当前设置与原配置对比）。
+                ForEach(addressLines, id: \.self) { line in
+                    footnote(line, identifier: "preview.sendAddress")
+                }
             }
             .font(.subheadline)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal)
             .padding(.vertical, 8)
         }
+    }
+
+    private func footnote(_ text: String, identifier: String) -> some View {
+        Text(verbatim: text)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier(identifier)
+    }
+
+    private var addressChangePresented: Binding<Bool> {
+        Binding(
+            get: { model.showPreview && model.pendingAddressChange != nil },
+            set: { if !$0 { model.pendingAddressChange = nil } }
+        )
     }
 
     private struct Feedback {
@@ -149,6 +210,11 @@ struct JSONPreviewView: View {
             return Feedback(message: "发送失败", symbol: "xmark.circle.fill", color: .red,
                             identifier: "preview.sendFailure")
         }
+    }
+
+    private static func isSuccess(_ result: ExportModel.ManualSendOutcome.Result) -> Bool {
+        if case .success = result { return true }
+        return false
     }
 
     private func visibleOutcome(id: UUID?) -> ExportModel.ManualSendOutcome? {

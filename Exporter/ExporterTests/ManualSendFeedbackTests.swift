@@ -7,8 +7,9 @@ struct ManualSendFeedbackTests {
     @Test(arguments: [SendReceipt.Destination.primary, .backup])
     func confirmedSendPublishesAndPersistsDatedReceipt(destination: SendReceipt.Destination) async throws {
         let undated = SendReceipt(destination: destination, host: "receiver.example.test")
-        let fixture = try Fixture(sender: StubSender { data in
-            #expect(data == Data("{}".utf8))
+        let fixture = try Fixture(sender: StubSender { url in
+            let sent = try Data(contentsOf: url)
+            #expect(sent == Data("{}".utf8))
             return undated
         })
         defer { fixture.cleanUp() }
@@ -180,6 +181,9 @@ struct ManualSendFeedbackTests {
 
         #expect(fixture.model.settings.lastSendAttempt == prior)
         #expect(fixture.model.settings.lastSendReceipt == nil)
+        // 发送前就失败：给出各自的原因，不静默返回，也不说「文件已保留」。
+        #expect(fixture.model.errorMessage == (missing ? RecoveryCopy.unreadableFile : RecoveryCopy.emptyFile))
+        #expect(fixture.model.manualSendOutcome == nil)
     }
 
     @Test(arguments: [false, true])
@@ -214,11 +218,11 @@ struct ManualSendFeedbackTests {
         }
     }
 
-    private nonisolated struct StubSender: ExportSender {
-        let respond: @Sendable (Data) async throws -> SendReceipt
+    private nonisolated struct StubSender: ExportFileSender {
+        let respond: @Sendable (URL) async throws -> SendReceipt
 
-        func send(_ data: Data) async throws -> SendReceipt {
-            try await respond(data)
+        func send(fileAt url: URL) async throws -> SendReceipt {
+            try await respond(url)
         }
     }
 
@@ -247,11 +251,10 @@ struct ManualSendFeedbackTests {
         let fileURL: URL
         let model: ExportModel
 
-        init(sender: any ExportSender, legacyReceipt: Data? = nil) throws {
+        init(sender: any ExportFileSender, legacyReceipt: Data? = nil) throws {
             let suite = "ManualSendFeedbackTests-\(UUID())"
-            let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).json")
+            let fileURL = try ExportFileStore.makeTestExportFile(tag: "ManualSendFeedbackTests")
             let defaults = try #require(UserDefaults(suiteName: suite))
-            try Data("{}".utf8).write(to: fileURL, options: .atomic)
             if let legacyReceipt {
                 defaults.set(legacyReceipt, forKey: "settings.lastSendReceipt")
             }

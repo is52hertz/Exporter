@@ -38,6 +38,9 @@ struct ContentView: View {
             .task {
                 await model.refreshAuthorizationState()
             }
+            // 只禁用主界面本身。放在 sheet / alert 之前：sheet 会继承这里的环境，
+            // 发送失败时预览里的提示框会停在「好」不可点（禁用状态在提示弹出时就定下了）。
+            .disabled(model.isWorking)
             .sheet(isPresented: $showSettings) {
                 SettingsView(settings: model.settings)
             }
@@ -58,7 +61,6 @@ struct ContentView: View {
             } message: {
                 Text("健康数据的授权面板只能由系统首次弹出，如需更改，请在「设置 → 隐私与安全性 → 健康」或「健康 App → 共享」中调整。用药记录和验光处方可以随时在这里重新选择。")
             }
-            .disabled(model.isWorking)
             .overlay {
                 if model.isReading {
                     readingOverlay
@@ -191,6 +193,10 @@ struct ContentView: View {
             }
             .buttonStyle(.glassProminent)
             .disabled(!model.canRead)
+
+            if let kept = model.visibleRecoverableExport() {
+                recoverableExportRow(kept)
+            }
         } footer: {
             VStack(alignment: .leading, spacing: 4) {
                 if let status = model.statusMessage {
@@ -212,6 +218,26 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    /// 发送没有成功、限时保留的文件：点按只重新打开预览，是否再发由用户在预览里决定。
+    private func recoverableExportRow(_ kept: RecoverableExport) -> some View {
+        Button {
+            Task { await model.reopenRecoverableExport() }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                // 只要这份文件曾经结果未确认，就一直按「未确认送达」提醒（不被之后的明确失败覆盖）：
+                // 接收端可能已经收到，不能说成「失败」，免得用户误以为没发出而重发。
+                Label(RecoveryCopy.homeTitle(kept), systemImage: "doc.badge.clock")
+                Group {
+                    Text(verbatim: RecoveryCopy.homeSubtitle(kept))
+                    Text(verbatim: RecoveryCopy.keptUntil(Self.sendDateFormatter.string(from: kept.expiresAt)))
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityIdentifier("home.recoverableExport")
     }
 
     /// 后台读取状态：与发送结果分开显示，读不出时进度保留、之后自动重试。
@@ -348,9 +374,15 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
 
                     if let count = confirm.estimatedCount {
-                        Text("约 \(count) 条样本")
-                            .font(.subheadline.weight(.medium))
-                            .contentTransition(.numericText())
+                        Group {
+                            if confirm.estimateIsLowerBound {
+                                Text("至少 \(count) 条样本")
+                            } else {
+                                Text("约 \(count) 条样本")
+                            }
+                        }
+                        .font(.subheadline.weight(.medium))
+                        .contentTransition(.numericText())
                     } else {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
@@ -453,9 +485,10 @@ struct ContentView: View {
 
     private var incrementalSyncText: String {
         if let date = model.settings.lastSyncDate {
-            return "上次同步：" + date.formatted(date: .abbreviated, time: .shortened)
+            // 手动增量在文件写成时推进：这是「已导出」，不代表已送达接收端。
+            return "上次导出：" + date.formatted(date: .abbreviated, time: .shortened)
         } else {
-            return "尚未同步过（将导出全部历史）"
+            return "尚未导出过（将导出全部历史）"
         }
     }
 

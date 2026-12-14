@@ -26,7 +26,7 @@ struct ResponseLimitTests {
     // MARK: 失败文案只含状态码和本地建议
 
     @Test(arguments: zip([401, 403, 404, 413, 500, 503, 418],
-                         ["Authorization", "Authorization", "路径", "日期段", "稍后重试", "稍后重试", "接收端的配置"]))
+                         ["Authorization", "Authorization", "路径", "时间段", "稍后重试", "稍后重试", "接收端的配置"]))
     func statusMessagesUseFixedLocalAdvice(_ status: Int, _ hint: String) {
         let message = SenderError.httpStatus(status).localizedDescription
         #expect(message.hasPrefix("服务器返回 \(status)。"))

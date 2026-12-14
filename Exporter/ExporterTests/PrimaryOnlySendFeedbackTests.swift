@@ -14,7 +14,9 @@ struct PrimaryOnlySendFeedbackTests {
         let previous = SendReceipt(destination: .primary, host: "receiver.example.test")
             .dated(at: Date(timeIntervalSince1970: 100))
         settings.lastSendReceipt = previous
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).json")
+        // 手动上传只接受导出目录里名字合法的文件。
+        let file = try ExportFileStore.live.prepareDirectory()
+            .appendingPathComponent("HealthExport-PrimaryOnly-\(UUID().uuidString).json")
         defer {
             try? FileManager.default.removeItem(at: file)
             defaults.removePersistentDomain(forName: suite)
@@ -40,30 +42,34 @@ struct PrimaryOnlySendFeedbackTests {
         #expect(requests.count == 1)
         #expect(requests.first?.url == endpoint)
         #expect(requests.first?.httpMethod == "POST")
-        #expect(requests.first?.httpBody == body)
+        // 手动发送从文件上传：请求本身不带内存里的 body，body 是导出文件。
+        #expect(requests.first?.httpBody == nil)
+        #expect(await probe.bodies == [.file(file)])
         #expect(model.manualSendOutcome?.result == .deliveryUnconfirmed)
         #expect(model.errorMessage == (saw201 ? SenderError.interruptedSuccessResponse(201).localizedDescription
                                            : SenderError.unconfirmedDelivery.localizedDescription))
         #expect(AppSettings(defaults: defaults).lastSendReceipt == previous)
     }
 
-    private nonisolated struct StubbedPrimarySender: ExportSender {
+    private nonisolated struct StubbedPrimarySender: ExportFileSender {
         let sender: HTTPSender
         let probe: AttemptProbe
 
-        func send(_ data: Data) async throws -> SendReceipt {
-            try await sender.send(data) { request, _ in await probe.interrupt(request) }
+        func send(fileAt url: URL) async throws -> SendReceipt {
+            try await sender.send(fileAt: url) { request, body, _ in await probe.interrupt(request, body: body) }
         }
     }
 
     private actor AttemptProbe {
         let evidence: POSTAttemptSummary
         private(set) var requests: [URLRequest] = []
+        private(set) var bodies: [UploadBody] = []
 
         init(evidence: POSTAttemptSummary) { self.evidence = evidence }
 
-        func interrupt(_ request: URLRequest) -> POSTOutcome {
+        func interrupt(_ request: URLRequest, body: UploadBody) -> POSTOutcome {
             requests.append(request)
+            bodies.append(body)
             return .failure(URLError(.networkConnectionLost), evidence)
         }
     }

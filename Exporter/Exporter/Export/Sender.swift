@@ -10,9 +10,20 @@ import Darwin
 import Foundation
 import os
 
-/// 将已编码的 JSON 负载发送到目的地。
+/// 将已编码的 JSON 负载发送到目的地（后台推送：每页有上限，留在内存）。
 nonisolated protocol ExportSender: Sendable {
     func send(_ data: Data) async throws -> SendReceipt
+}
+
+/// 手动发送：直接从已写好的导出文件上传（URLSession 按需读取文件），不把整份文件读进内存。
+nonisolated protocol ExportFileSender: Sendable {
+    func send(fileAt url: URL) async throws -> SendReceipt
+}
+
+/// 一次 POST 的请求体：内存里的数据（后台分页）或已落盘的导出文件（手动发送）。
+nonisolated enum UploadBody: Sendable, Equatable {
+    case data(Data)
+    case file(URL)
 }
 
 nonisolated struct SendReceipt: Codable, Equatable, Sendable {
@@ -75,7 +86,7 @@ nonisolated enum SenderError: LocalizedError {
         switch code {
         case 401, 403: return "请检查 Authorization 头是否正确。"
         case 404: return "请检查主地址的路径是否正确。"
-        case 413: return "数据量超过接收端限制，可缩短日期段或减少指标后重试。"
+        case 413: return "数据量超过接收端限制，可缩短时间段或减少指标后重试。"
         case 429: return "接收端请求过于频繁，请稍后重试。"
         case 300...399: return "接收端要求重定向，为保护数据未跟随，请填写最终地址。"
         case 500...599: return "接收端出错，请稍后重试或检查接收端日志。"
@@ -117,20 +128,25 @@ nonisolated final class POSTStartAuthorization: Sendable {
 }
 
 /// 通过 HTTP POST 发送 JSON。地址与可选 Authorization 头来自 AppSettings。
-nonisolated struct HTTPSender: ExportSender {
+nonisolated struct HTTPSender: ExportSender, ExportFileSender {
     let endpoint: String
     let backupEndpoint: String
     let authorizationHeader: String?
     let session: URLSession
     private let startAuthorization: POSTStartAuthorization?
+    /// 每次要向某一处发起 POST 前调用（主地址、回退时的备用地址），用来记下实际最后尝试的是哪一处。
+    /// 只报角色，不改变路由、回退或错误分类。
+    private let attemptObserver: (@Sendable (SendReceipt.Destination) -> Void)?
 
     init(endpoint: String, backupEndpoint: String = "", authorizationHeader: String?,
-         session: URLSession = HTTPSender.secureSession, startAuthorization: POSTStartAuthorization? = nil) {
+         session: URLSession = HTTPSender.secureSession, startAuthorization: POSTStartAuthorization? = nil,
+         attemptObserver: (@Sendable (SendReceipt.Destination) -> Void)? = nil) {
         self.endpoint = endpoint
         self.backupEndpoint = backupEndpoint
         self.authorizationHeader = authorizationHeader
         self.session = session
         self.startAuthorization = startAuthorization
+        self.attemptObserver = attemptObserver
     }
 
     /// 保留手动与后台的共享会话和各自的时限。
@@ -176,22 +192,45 @@ nonisolated struct HTTPSender: ExportSender {
 
     @discardableResult
     func send(_ data: Data) async throws -> SendReceipt {
+        try await upload(.data(data))
+    }
+
+    /// 从文件上传（uploadTask(with:fromFile:)）。主备回退、结果不确定的判定、拒绝重定向、会话与时限都与内存数据相同。
+    /// 调用方须保证上传期间文件不被删除。
+    @discardableResult
+    func send(fileAt url: URL) async throws -> SendReceipt {
+        try await upload(.file(url))
+    }
+
+    private func upload(_ body: UploadBody) async throws -> SendReceipt {
         let startAuthorization = self.startAuthorization
-        return try await route(data) { request, session in
-            await Self.perform(request, session: session, startAuthorization: startAuthorization)
+        return try await route(body) { request, body, session in
+            await Self.perform(request, body: body, session: session, startAuthorization: startAuthorization)
         }
     }
 
     /// Injectable transport for testing the actual routing and retry policy without networking.
     func send(_ data: Data, attempt: @Sendable (URLRequest, URLSession) async -> POSTOutcome) async throws -> SendReceipt {
+        try await upload(.data(data)) { request, _, session in await attempt(request, session) }
+    }
+
+    /// Injectable transport for file uploads. The request carries no httpBody; the body is passed separately.
+    func send(fileAt url: URL,
+              attempt: @Sendable (URLRequest, UploadBody, URLSession) async -> POSTOutcome) async throws -> SendReceipt {
+        try await upload(.file(url), attempt: attempt)
+    }
+
+    private func upload(_ body: UploadBody,
+                        attempt: @Sendable (URLRequest, UploadBody, URLSession) async -> POSTOutcome) async throws -> SendReceipt {
         let startAuthorization = self.startAuthorization
-        return try await route(data) { request, session in
+        return try await route(body) { request, body, session in
             if let startAuthorization, startAuthorization.withValidPermission({ true }) == nil { return .notStarted }
-            return await attempt(request, session)
+            return await attempt(request, body, session)
         }
     }
 
-    private func route(_ data: Data, attempt: @Sendable (URLRequest, URLSession) async -> POSTOutcome) async throws -> SendReceipt {
+    private func route(_ body: UploadBody,
+                       attempt: @Sendable (URLRequest, UploadBody, URLSession) async -> POSTOutcome) async throws -> SendReceipt {
         try Task.checkCancellation()
         let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw SenderError.missingEndpoint }
@@ -214,7 +253,8 @@ nonisolated struct HTTPSender: ExportSender {
             backupURL = validated
         }
 
-        let primaryOutcome = await attempt(request(for: primary, data: data, shortIdleTimeout: backupURL != nil), session)
+        attemptObserver?(.primary)
+        let primaryOutcome = await attempt(request(for: primary, body: body, shortIdleTimeout: backupURL != nil), body, session)
         if let backupURL, !Task.isCancelled,
            case .failure(let error, let evidence) = primaryOutcome,
            evidence.provesNeverConnected, Self.isConnectError(error) {
@@ -226,13 +266,14 @@ nonisolated struct HTTPSender: ExportSender {
                 backupSession = session
             }
             try Task.checkCancellation()
-            let backupOutcome = await attempt(request(for: backupURL, data: data), backupSession)
+            attemptObserver?(.backup)
+            let backupOutcome = await attempt(request(for: backupURL, body: body), body, backupSession)
             return try Self.finish(backupOutcome, at: backupURL, destination: .backup)
         }
         return try Self.finish(primaryOutcome, at: primary, destination: .primary)
     }
 
-    private func request(for url: URL, data: Data, shortIdleTimeout: Bool = false) -> URLRequest {
+    private func request(for url: URL, body: UploadBody, shortIdleTimeout: Bool = false) -> URLRequest {
         var request = URLRequest(url: url)
         if shortIdleTimeout { request.timeoutInterval = 10 }
         request.httpMethod = "POST"
@@ -240,14 +281,20 @@ nonisolated struct HTTPSender: ExportSender {
         if let header = authorizationHeader?.trimmingCharacters(in: .whitespacesAndNewlines), !header.isEmpty {
             request.setValue(header, forHTTPHeaderField: "Authorization")
         }
-        request.httpBody = data
+        // 文件上传不设 httpBody：由 uploadTask 从文件读取（长度按文件大小）。
+        if case .data(let data) = body { request.httpBody = data }
         return request
     }
 
-    private static func perform(_ request: URLRequest, session: URLSession,
+    private static func perform(_ request: URLRequest, body: UploadBody, session: URLSession,
                                 startAuthorization: POSTStartAuthorization?) async -> POSTOutcome {
         let delegate = NoRedirectDelegate(recordsPostEvidence: true)
-        let task = session.dataTask(with: request)
+        // 上传任务是数据任务的子类：同一套代理回调（证据收集、拒绝重定向、读完即丢弃响应体）都照常生效。
+        let task: URLSessionDataTask
+        switch body {
+        case .data: task = session.dataTask(with: request)
+        case .file(let url): task = session.uploadTask(with: request, fromFile: url)
+        }
         task.delegate = delegate
         return await withTaskCancellationHandler {
             let resume: @Sendable () -> Bool = {

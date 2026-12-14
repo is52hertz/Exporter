@@ -439,6 +439,76 @@ final class HealthKitManager {
         }
     }
 
+    // MARK: 条数估算（有上限）
+
+    /// 确认弹层里的条数估算。count 是各指标最多数到上限后的合计；isLowerBound 为真时实际条数可能更多（「至少 N 条」）。
+    nonisolated struct SampleEstimate: Sendable, Equatable {
+        let count: Int
+        let isLowerBound: Bool
+    }
+
+    /// 估算时每个指标最多取的对象数（样本 + 删除记录）。估算只数条数，不转换、不保留样本，
+    /// 同时在途的查询受 12 项窗口限制，所以估算占用的内存有固定上限，与总量无关。
+    nonisolated static let estimateLimitPerMetric = 2000
+
+    /// 用有上限的查询估算本次导出的样本条数，用于决定前给用户参考；不读取全部样本。
+    /// 增量：从当前进度起的 anchored 查询（limit 有限）；日期段：同一谓词的样本查询（limit 有限、不排序）。
+    /// 跳过规则与读取一致（未授权等计 0 条）；取消时不再启动新查询，已启动的停止。
+    nonisolated func estimate(metrics: [HealthMetric], mode: SyncMode, start: Date?, end: Date?,
+                              limitPerMetric: Int = estimateLimitPerMetric) async throws -> SampleEstimate {
+        guard isHealthDataAvailable else { throw HealthError.unavailable }
+        let limit = max(1, limitPerMetric)
+        typealias Part = (count: Int, capped: Bool)
+        return try await withThrowingTaskGroup(of: Part.self) { group in
+            func submit(_ metric: HealthMetric, to group: inout ThrowingTaskGroup<Part, Error>) {
+                group.addTask {
+                    do {
+                        return try await self.estimateOne(metric, mode: mode, start: start, end: end, limit: limit)
+                    } catch where !Self.isCancellation(error) && Self.shouldSkip(error, metric: metric) {
+                        return (0, false)
+                    }
+                }
+            }
+            var nextIndex = 0
+            while nextIndex < min(Self.maxConcurrentQueries, metrics.count) {
+                try Task.checkCancellation()
+                submit(metrics[nextIndex], to: &group)
+                nextIndex += 1
+            }
+            var total = 0
+            var capped = false
+            while let part = try await group.next() {
+                try Task.checkCancellation()
+                total += part.count
+                capped = capped || part.capped
+                if nextIndex < metrics.count {
+                    submit(metrics[nextIndex], to: &group)
+                    nextIndex += 1
+                }
+            }
+            try Task.checkCancellation()
+            return SampleEstimate(count: total, isLowerBound: capped)
+        }
+    }
+
+    private nonisolated func estimateOne(_ metric: HealthMetric, mode: SyncMode, start: Date?, end: Date?,
+                                         limit: Int) async throws -> (count: Int, capped: Bool) {
+        guard let type = metric.sampleType else { return (0, false) }
+        let engine = queryEngine
+        switch mode {
+        case .incremental:
+            let storedAnchor = anchorStore.anchor(for: metric)
+            let (samples, deletedCount, _) = try await Self.runOnce { finish in
+                engine.anchoredQuery(type, nil, storedAnchor, limit, finish)
+            }
+            return (samples.count, samples.count + deletedCount >= limit)
+        case .range:
+            let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: [.strictStartDate])
+            let samples = try await runSampleQuery(type, predicate: predicate, limit: limit, sort: [])
+            return (samples.count, samples.count >= limit)
+        }
+    }
+
     /// 单指标查询失败是否应跳过（而非让整体导出失败）：
     /// 授权未决/被拒的指标（部分类型不出现在授权面板，用户无法授予），
     /// 以及逐对象授权类型（视力处方/用药）的任何错误。
@@ -483,8 +553,8 @@ final class HealthKitManager {
         let storedAnchor = anchors.anchor(for: metric)
         let predicate = Self.lookbackPredicate(maxLookback)
         let engine = queryEngine
-        let (samples, newAnchor) = try await Self.runOnce { finish in
-            engine.anchoredQuery(type, predicate, storedAnchor, finish)
+        let (samples, _, newAnchor) = try await Self.runOnce { finish in
+            engine.anchoredQuery(type, predicate, storedAnchor, HKObjectQueryNoLimit, finish)
         }
         try Task.checkCancellation()
         let anchorData = newAnchor.flatMap { AnchorStore.archive($0) }

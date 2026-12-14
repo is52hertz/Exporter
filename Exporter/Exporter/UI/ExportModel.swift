@@ -15,7 +15,11 @@ import UIKit
 final class ExportModel {
     let settings: AppSettings
     let health: HealthKitManager
-    private let manualSender: (any ExportSender)?
+    private let manualSender: (any ExportFileSender)?
+    /// 仅供测试：按本次发送用的设置构造手动发送（用来确认重发总是用当前设置）。
+    private let manualSenderFactory: (@Sendable (ManualSendTarget) -> any ExportFileSender)?
+    /// 导出文件的专用目录（明确的文件保护；启动清理）。
+    let files: ExportFileStore
 
     // 导出产物（大数据落盘，仅轻量摘要驻留内存，避免巨型字符串卡渲染）
     var exportFileURL: URL? {
@@ -54,12 +58,18 @@ final class ExportModel {
                     }
                 }
                 clearManualSendFeedback()
+                pendingAddressChange = nil
             }
         }
     }
 
+    /// 重发保留的文件时地址与原发送时不同：等用户确认（预览里弹出确认框）。
+    var pendingAddressChange: SendAddressChange?
+
     // 预览反馈只属于当前手动发送，不从首页保存的收据恢复。
     private(set) var isSending = false
+    /// 正在上传的文件：上传期间不删除（新导出替换、启动清理都跳过它）。
+    private(set) var sendingFileURL: URL?
     private(set) var manualSendOutcome: ManualSendOutcome?
     private var manualFeedbackAttemptID: UUID?
 
@@ -72,6 +82,8 @@ final class ExportModel {
 
         let id: UUID
         let result: Result
+        /// 已为当前这份文件写下有效的待恢复标记（只有这时才说「文件已保留」）。
+        var fileKept = false
     }
 
     // 授权
@@ -88,10 +100,11 @@ final class ExportModel {
     // 大导出确认弹层（非 nil 即显示）
     var confirm: LargeExportConfirm?
 
-    /// 确认弹层背后的估算读取（任务链上的一环）。
+    /// 确认弹层背后的条数估算（有上限的查询，任务链上的一环）。
     private var fetchTask: Task<Void, Never>?
     /// 当前估算的标识：只有仍是当前估算的结果才写回弹层，迟到结果不会覆盖新结果。
     private var estimateID: UUID?
+    /// 读后兜底弹出确认时已经读完的结果：「继续全部」直接用它，不再查询。估算弹层没有这份结果。
     private var pendingOutcome: HealthKitManager.FetchOutcome?
 
     /// 大导出确认状态。estimatedCount 为 nil 表示仍在估算。
@@ -99,6 +112,8 @@ final class ExportModel {
         let spanText: String
         var estimatedCount: Int?
         let recentDays: Int
+        /// 估算到了上限：实际条数可能更多，显示「至少 N 条」。
+        var estimateIsLowerBound = false
     }
 
     /// 预览摘要里展示的单指标条数。后台任务中构造，需脱离 MainActor 隔离。
@@ -116,10 +131,14 @@ final class ExportModel {
         self.init(settings: AppSettings(), health: HealthKitManager())
     }
 
-    init(settings: AppSettings, health: HealthKitManager, manualSender: (any ExportSender)? = nil) {
+    init(settings: AppSettings, health: HealthKitManager, manualSender: (any ExportFileSender)? = nil,
+         files: ExportFileStore = .live,
+         manualSenderFactory: (@Sendable (ManualSendTarget) -> any ExportFileSender)? = nil) {
         self.settings = settings
         self.health = health
         self.manualSender = manualSender
+        self.manualSenderFactory = manualSenderFactory
+        self.files = files
     }
 
     var canRead: Bool { !settings.selectedMetrics.isEmpty }
@@ -316,7 +335,7 @@ final class ExportModel {
     }
 
     /// 所选指标都没有可用 anchor 时的提示（读取会从头开始）。
-    static let noProgressText = "所选指标没有可用的同步进度，本次将导出全部历史数据，可能较多。"
+    static let noProgressText = "所选指标没有可用的导出进度，本次将导出全部历史数据，可能较多。"
 
     /// 按快照决定是否先弹大导出确认。增量模式按所选指标里最旧的进度时间估算跨度；
     /// 旧版本保存、没有时间的 anchor 仍然有效（读取只取其后新增），但时间未知，按中性说明提示；
@@ -345,15 +364,15 @@ final class ExportModel {
             guard !dated.isEmpty || !undated.isEmpty else { return .confirm(spanText: noProgressText) }
             var parts: [String] = []
             if let oldest = dated.min(), now.timeIntervalSince(oldest) > threshold {
-                parts.append("本次将导出自上次同步约 \(days(now.timeIntervalSince(oldest))) 天的数据。")
+                parts.append("本次将导出自上次导出约 \(days(now.timeIntervalSince(oldest))) 天的数据。")
             }
             if !undated.isEmpty {
                 let who = undated.count == metrics.count ? "所选指标" : "部分指标"
-                parts.append("\(who)无法确定上次同步时间，本次增量可能较多。")
+                parts.append("\(who)无法确定上次导出时间，本次增量可能较多。")
             }
             guard !parts.isEmpty else { return .direct(unprogressed: Set(none)) }
             if !none.isEmpty {
-                parts.append("另有\(metricList(none))还没有同步进度，将导出全部历史。")
+                parts.append("另有\(metricList(none))还没有导出进度，将导出全部历史。")
             }
             return .confirm(spanText: parts.joined())
         }
@@ -396,7 +415,7 @@ final class ExportModel {
     nonisolated static func probeConfirmText(old: [HealthMetric], unknown: [HealthMetric]) -> String {
         var parts: [String] = []
         if !old.isEmpty {
-            parts.append("\(metricList(old))还没有同步进度，本次将导出全部历史数据，可能较多。")
+            parts.append("\(metricList(old))还没有导出进度，本次将导出全部历史数据，可能较多。")
         }
         if !unknown.isEmpty {
             parts.append("无法确认\(metricList(unknown))的数据范围，可能较多。")
@@ -442,13 +461,14 @@ final class ExportModel {
         cancelEstimate()
         let id = UUID()
         estimateID = id
+        // 只做有上限的计数查询，不读取全部样本；「继续全部」时才完整读取。
         fetchTask = chainWork { [weak self] in
             guard let self, !Task.isCancelled, self.estimateID == id else { return }
             do {
-                let outcome = try await self.health.fetch(metrics: metrics, mode: mode, start: start, end: end)
+                let estimate = try await self.health.estimate(metrics: metrics, mode: mode, start: start, end: end)
                 guard !Task.isCancelled, self.estimateID == id else { return }
-                self.pendingOutcome = outcome
-                self.confirm?.estimatedCount = outcome.samples.count
+                self.confirm?.estimatedCount = estimate.count
+                self.confirm?.estimateIsLowerBound = estimate.isLowerBound
             } catch {
                 guard !Task.isCancelled, self.estimateID == id else { return }
                 self.estimateID = nil
@@ -497,19 +517,39 @@ final class ExportModel {
         error is CancellationError || Task.isCancelled
     }
 
-    /// 继续导出全部：复用确认阶段已取的样本，不重复查询。
+    /// 继续导出全部：估算只数了条数，这里才完整读取（可取消）；读后兜底时已读完的结果直接复用，不重复查询。
     func confirmContinueAll() {
-        guard let outcome = pendingOutcome else { return }   // 估算未完成时按钮应禁用
+        guard confirm?.estimatedCount != nil else { return }   // 估算未完成时按钮应禁用
         // 连点守护：同步置 isWorking，同一 runloop 内的第二次点击直接被拦下。
         guard !isWorking else { return }
         isWorking = true
         let snap = confirmSnapshot ?? makeSnapshot()
         let metrics = confirmMetrics ?? selectedMetricsInOrder
+        let readyOutcome = pendingOutcome
         confirm = nil
         confirmSnapshot = nil
         confirmMetrics = nil
         cancelEstimate()
+        let mode = snap.mode
+        let start = snap.mode == .range ? snap.rangeStart : nil
+        let end = snap.mode == .range ? snap.rangeEnd : nil
+        // 任务链保证被取消的估算停止后才发起完整读取。
         beginReading { [self] in
+            let outcome: HealthKitManager.FetchOutcome
+            if let readyOutcome {
+                outcome = readyOutcome
+            } else {
+                guard !Task.isCancelled else { return noteReadingCancelled() }
+                do {
+                    outcome = try await health.fetch(metrics: metrics, mode: mode, start: start, end: end)
+                } catch where Self.isCancellation(error) {
+                    return noteReadingCancelled()
+                } catch {
+                    errorMessage = error.localizedDescription
+                    return
+                }
+                guard !Task.isCancelled else { return noteReadingCancelled() }
+            }
             await finishExport(outcome: outcome, metrics: metrics,
                                isFullIncremental: outcome.isIncremental, snapshot: snap)
         }
@@ -593,7 +633,7 @@ final class ExportModel {
                     confirmMetrics = metrics
                     pendingOutcome = outcome
                     confirm = LargeExportConfirm(
-                        spanText: "\(Self.metricList(history))还没有同步进度，本次将导出全部历史数据，可能较多。",
+                        spanText: "\(Self.metricList(history))还没有导出进度，本次将导出全部历史数据，可能较多。",
                         estimatedCount: outcome.samples.count, recentDays: snap.thresholdDays)
                     return
                 }
@@ -626,7 +666,7 @@ final class ExportModel {
         if allSkipped || (isFullIncremental && outcome.pendingAnchors.isEmpty) {
             statusMessage = nil
             errorMessage = isFullIncremental
-                ? "所选指标都无法读取（可能未授权），没有生成文件，也没有更新同步进度。"
+                ? "所选指标都无法读取（可能未授权），没有生成文件，也没有更新导出进度。"
                 : "所选指标都无法读取（可能未授权），没有生成文件。"
             return
         }
@@ -642,12 +682,14 @@ final class ExportModel {
                                                           includeUUID: snapshot.includeUUID,
                                                           profile: profile,
                                                           replacing: nil,
+                                                          files: files,
                                                           afterChunk: afterArtifactChunk)
             guard !Task.isCancelled else {
                 try? FileManager.default.removeItem(at: artifact.fileURL)
                 return noteReadingCancelled()
             }
-            if let previousURL = exportFileURL, previousURL != artifact.fileURL {
+            if let previousURL = exportFileURL, previousURL != artifact.fileURL, files.isExportFile(previousURL),
+               !isFileInUse(previousURL) {
                 try? FileManager.default.removeItem(at: previousURL)
             }
             // 写盘成功，此刻才提交 anchor / lastSyncDate（仅全量增量）。
@@ -704,6 +746,7 @@ final class ExportModel {
                                                     includeUUID: Bool,
                                                     profile: ExportProfile?,
                                                     replacing previousURL: URL?,
+                                                    files: ExportFileStore = .live,
                                                     exportedAt: Date = Date(),
                                                     afterChunk: (@Sendable (URL) throws -> Void)? = nil) async throws -> ExportArtifact {
         let work = Task.detached(priority: .userInitiated) {
@@ -716,8 +759,10 @@ final class ExportModel {
             // 写失败时上一份可分享的文件仍在。
             let stamp = Date().formatted(.iso8601.year().month().day()
                 .timeSeparator(.omitted).dateSeparator(.omitted).time(includingFractionalSeconds: false))
-            let fileURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("HealthExport-\(stamp)-\(UUID().uuidString.prefix(8)).json")
+            // 专用目录（明确的文件保护、不进备份）；目录建不出来、保护等级或排除备份设不上时抛出，
+            // 在写第一块之前停下：不生成文件，调用方也不会提交进度。
+            let folder = try files.prepareDirectory()
+            let fileURL = folder.appendingPathComponent("HealthExport-\(stamp)-\(UUID().uuidString.prefix(8)).json")
             let (byteCount, head) = try Self.writeChunked(document, to: fileURL, afterChunk: afterChunk)
             if let previousURL, previousURL != fileURL {
                 try? FileManager.default.removeItem(at: previousURL)
@@ -751,8 +796,9 @@ final class ExportModel {
                                                  afterChunk: (@Sendable (URL) throws -> Void)?) throws -> (Int, Data) {
         let fileManager = FileManager.default
         let partialURL = fileURL.appendingPathExtension("partial")
-        // 与原先 data.write(to:options: .atomic) 一样使用默认文件保护级别。
-        guard fileManager.createFile(atPath: partialURL.path, contents: nil) else {
+        // 明确的文件保护等级（见 ExportFileStore）；改名后保持不变。
+        guard fileManager.createFile(atPath: partialURL.path, contents: nil,
+                                     attributes: ExportFileStore.fileAttributes) else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: partialURL])
         }
         var byteCount = 0
@@ -793,14 +839,251 @@ final class ExportModel {
         return (String(decoding: prefix, as: UTF8.self), true)
     }
 
+    // MARK: 导出文件保留与清理
+
+    /// 正在使用、不能删除的文件：正在上传的、限时保留待恢复的。
+    private func isFileInUse(_ url: URL) -> Bool {
+        if url == sendingFileURL { return true }
+        if let kept = recoverableFileURL, url == kept { return true }
+        return false
+    }
+
+    /// 发送开始时的摘要（发送没有成功时据此保留文件）。不是导出目录里的合法导出文件就不保留。
+    /// 只有总条数和字节数：逐项明细和日期不进偏好设置。
+    private struct RecoveryDraft {
+        let fileURL: URL
+        let configured: SendHosts
+        let sampleCount: Int
+        let byteCount: Int
+    }
+
+    /// 标记为待恢复（只保留最近一份）。同一份文件再次没成功时合并：文件层的未确认记录不被后来的失败抹掉。
+    /// 换成另一份文件时，上一份待恢复的文件（名字合法、且不在使用中）删掉。返回是否为这份文件写下了标记。
+    @discardableResult
+    private func keepForRecovery(_ draft: RecoveryDraft?, outcome: RecoverableExport.Outcome,
+                                 attempted: SendReceipt.Destination?, at date: Date) -> Bool {
+        guard let draft, files.isExportFile(draft.fileURL), draft.byteCount > 0 else { return false }
+        let name = draft.fileURL.lastPathComponent
+        let previous = settings.recoverableExport
+        let attempt = AttemptHosts(configured: draft.configured, attempted: attempted)
+        if let previous, previous.fileName == name {
+            settings.recoverableExport = previous.recording(attempt, outcome: outcome, at: date,
+                                                            sampleCount: draft.sampleCount, byteCount: draft.byteCount)
+        } else {
+            settings.recoverableExport = .first(fileName: name, attempt: attempt, outcome: outcome, at: date,
+                                                sampleCount: draft.sampleCount, byteCount: draft.byteCount)
+            if let previous, let previousURL = files.exportFileURL(named: previous.fileName),
+               previousURL != exportFileURL, previousURL != sendingFileURL {
+                try? FileManager.default.removeItem(at: previousURL)
+            }
+        }
+        return true
+    }
+
+    /// 待恢复文件的位置；标记里的文件名不合法时为 nil（损坏的标记不能指向任意位置）。
+    var recoverableFileURL: URL? {
+        settings.recoverableExport.flatMap { files.exportFileURL(named: $0.fileName) }
+    }
+
+    /// 首页可显示的待恢复文件（未过期）。
+    func visibleRecoverableExport(now: Date = Date()) -> RecoverableExport? {
+        guard let kept = settings.recoverableExport, !kept.isExpired(at: now),
+              ExportFileStore.isExportFileName(kept.fileName) else { return nil }
+        return kept
+    }
+
+    /// 当前预览是否就是待恢复的文件。
+    var isPreviewingRecoverableExport: Bool {
+        guard let url = exportFileURL, let kept = recoverableFileURL else { return false }
+        return url == kept
+    }
+
+    /// 这份文件的待恢复标记（当前文件就是标记指向的文件时）。
+    func recoverableExport(for url: URL?) -> RecoverableExport? {
+        guard let url, let kept = settings.recoverableExport, let keptURL = recoverableFileURL, url == keptURL else { return nil }
+        return kept
+    }
+
+    // MARK: 重发地址（Ato 652）
+
+    /// 本次手动发送会用的地址：总是当前设置，不用保留文件里记下的旧地址。只取主机名。
+    var currentSendAddress: CurrentSendAddress {
+        if settings.isEndpointRecordUnavailable { return .unreadable }
+        let primary = settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !primary.isEmpty else { return .unconfigured }
+        guard let primaryHost = HTTPSender.validatedURL(primary)?.host, !primaryHost.isEmpty else { return .invalid }
+        let backup = settings.backupEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !backup.isEmpty else {
+            return .valid(SendHosts(primary: SendHosts.normalized(primaryHost), backup: nil))
+        }
+        guard let backupHost = HTTPSender.validatedBackupURL(backup)?.host, !backupHost.isEmpty else { return .invalid }
+        return .valid(SendHosts(primary: SendHosts.normalized(primaryHost), backup: SendHosts.normalized(backupHost)))
+    }
+
+    /// 预览底部的地址行：当前文件仍有待恢复标记时一直显示（重新打开时，以及同页发送失败或未确认之后），
+    /// 让用户看清本次会发到哪里；没有标记时为空。
+    var previewAddressLines: [String] {
+        guard let kept = recoverableExport(for: exportFileURL) else { return [] }
+        return RecoveryCopy.addressLines(original: kept.originalSendHosts, current: currentSendAddress)
+    }
+
+    /// 重新打开的保留文件在当前地址状态下不能发：没有配置地址，或地址暂时读不出（发送按钮不可点）。
+    var isRecoverableSendBlocked: Bool {
+        guard isPreviewingRecoverableExport else { return false }
+        switch currentSendAddress {
+        case .unconfigured, .unreadable: return true
+        case .valid, .invalid: return false
+        }
+    }
+
+    struct SendAddressChange: Equatable {
+        let fileName: String
+        /// nil：原发送地址未知。
+        let original: SendHosts?
+        let current: SendHosts
+    }
+
+    nonisolated struct ManualSendTarget: Sendable {
+        let endpoint: String
+        let backupEndpoint: String
+        let authorizationHeader: String
+        /// 发送方在每次向某一处发起 POST 前报告角色（主 / 备用），用来记下实际最后尝试的是哪一处。
+        let reportAttempt: @Sendable (SendReceipt.Destination) -> Void
+    }
+
+    /// 要发的是保留的文件，且当前主 / 备用主机和原发送时不同（或原发送地址未知）：返回需要用户确认的变化。
+    /// 当前地址不合规时不在这里拦，交给发送报出原有的地址错误。
+    func sendAddressChange(for fileURL: URL) -> SendAddressChange? {
+        guard let kept = recoverableExport(for: fileURL),
+              case .valid(let current) = currentSendAddress else { return nil }
+        let original = kept.originalSendHosts
+        guard original != current else { return nil }
+        return SendAddressChange(fileName: kept.fileName, original: original, current: current)
+    }
+
+    static let recoverableMissingMessage = RecoveryCopy.recoverableMissing
+
+    /// 重新打开待恢复的文件：只打开预览，不发送；是否再发由用户在预览里点「发送到 API」决定。
+    /// 打开前核对文件：确实不在（或标记无效）才清除标记；暂时读不出保留标记、可以重试；
+    /// 为空、长度和记录不符或不是普通文件时不打开（不显示错的摘要，也不让人发残缺文件）。
+    func reopenRecoverableExport() async {
+        guard !isWorking, !showPreview, confirm == nil, let kept = settings.recoverableExport else { return }
+        guard !kept.isExpired(at: Date()), let url = files.exportFileURL(named: kept.fileName) else {
+            settings.recoverableExport = nil
+            errorMessage = Self.recoverableMissingMessage
+            return
+        }
+        isWorking = true
+        defer { isWorking = false }
+        let expected = kept.byteCount
+        let result = await Task.detached(priority: .userInitiated) { Self.readRecoverable(url, expectedByteCount: expected) }.value
+        // 等待期间标记变了（如另一处已清掉）：不打开。
+        guard settings.recoverableExport == kept else { return }
+        let head: (byteCount: Int, snippet: String, truncated: Bool)
+        switch result {
+        case .ok(let preview): head = preview
+        case .missing:
+            settings.recoverableExport = nil
+            errorMessage = Self.recoverableMissingMessage
+            return
+        case .damaged:
+            errorMessage = RecoveryCopy.recoverableDamaged
+            return
+        case .unreadable:
+            errorMessage = RecoveryCopy.recoverableUnreadable
+            return
+        }
+        if let current = exportFileURL, current != url, files.isExportFile(current), !isFileInUse(current) {
+            try? FileManager.default.removeItem(at: current)
+        }
+        exportFileURL = url
+        exportByteCount = head.byteCount
+        previewSnippet = head.snippet
+        previewTruncated = head.truncated
+        sampleCount = kept.sampleCount
+        // 逐项明细和日期不进偏好设置，重新打开时摘要只有文件大小。
+        metricCounts = []
+        dataStart = nil
+        dataEnd = nil
+        errorMessage = nil
+        showPreview = true
+    }
+
+    nonisolated enum RecoverableRead: Sendable {
+        case ok((byteCount: Int, snippet: String, truncated: Bool))
+        case missing
+        case damaged
+        case unreadable
+    }
+
+    /// 核对保留的文件并读开头。在后台线程调用。
+    nonisolated static func readRecoverable(_ url: URL, expectedByteCount: Int) -> RecoverableRead {
+        switch ExportFileStore.inspect(url) {
+        case .missing: return .missing
+        case .unreadable: return .unreadable
+        case .notRegularFile: return .damaged
+        case .regular(let byteCount):
+            guard byteCount > 0, byteCount == expectedByteCount else { return .damaged }
+            do {
+                return .ok(try readPreview(of: url))
+            } catch {
+                return ExportFileStore.isMissing(error) ? .missing : .unreadable
+            }
+        }
+    }
+
+    /// 读文件开头生成预览片段（不读整份文件）。在后台线程调用。
+    nonisolated static func readPreview(of url: URL) throws -> (byteCount: Int, snippet: String, truncated: Bool) {
+        let byteCount = try fileByteCount(at: url)
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let head = try handle.read(upToCount: previewByteLimit + 1) ?? Data()
+        let (snippet, truncated) = makeSnippet(head: head, totalByteCount: byteCount)
+        return (byteCount, snippet, truncated)
+    }
+
+    /// 启动时清理导出目录里的过期文件（含写到一半的 .partial、旧版本留在临时目录的文件）。
+    /// 跳过正在预览 / 分享的当前文件、正在上传的文件、仍在保留期内的待恢复文件，以及刚改过的文件；
+    /// 待恢复文件过了保留期就一并删除。接在任务链上，导出会等它结束。
+    @discardableResult
+    func cleanUpExportFiles(now: Date = Date()) -> Task<Void, Never> {
+        var keep: Set<String> = []
+        if let kept = settings.recoverableExport {
+            if kept.isExpired(at: now) {
+                settings.recoverableExport = nil
+            } else if ExportFileStore.isExportFileName(kept.fileName) {
+                // 暂时读不出的保留文件也留着（标记还在就不删）。名字不合法的标记不影响清理哪些文件。
+                keep.insert(kept.fileName)
+            }
+        }
+        for url in [exportFileURL, sendingFileURL].compactMap({ $0 }) where files.isExportFile(url) {
+            keep.insert(url.lastPathComponent)
+        }
+        let files = self.files
+        let keepNames = keep
+        return chainWork {
+            _ = await Task.detached(priority: .utility) {
+                files.removeStaleFiles(keeping: keepNames, now: now)
+            }.value
+        }
+    }
+
     // MARK: 发送
+
+    /// 文件字节数；文件不存在时抛出。在后台线程调用。
+    nonisolated static func fileByteCount(at url: URL) throws -> Int {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes[.size] as? NSNumber)?.intValue ?? 0
+    }
 
     private func clearManualSendFeedback() {
         manualFeedbackAttemptID = nil
         manualSendOutcome = nil
     }
 
-    func send() async {
+    /// confirmingAddressChange：用户在地址确认框里点了「确认发送」时传入当时确认的变化；
+    /// 确认之后地址又变了，会重新要求确认。
+    func send(confirmingAddressChange confirmed: SendAddressChange? = nil) async {
         guard showPreview, !isWorking, !Task.isCancelled else { return }
         clearManualSendFeedback()
         // 第一次 await 之前就占用发送状态并记下这次尝试对应的预览文件和条数：
@@ -813,6 +1096,7 @@ final class ExportModel {
         isSending = true
         defer {
             manualFeedbackAttemptID = nil
+            sendingFileURL = nil
             isSending = false
             isWorking = false
         }
@@ -835,37 +1119,123 @@ final class ExportModel {
             errorMessage = "没有可发送的数据，请先读取。"
             return
         }
+        // 上传前核对文件：导出目录里名字合法的导出文件、普通文件、能打开、非空；
+        // 保留的文件还要和记录的长度一致。只取大小（不读内容），上传时由 URLSession 从文件按需读取。
+        let kept = recoverableExport(for: fileURL)
+        let state: ExportFileStore.FileState
+        if files.isExportFile(fileURL) {
+            state = await Task.detached(priority: .userInitiated) { ExportFileStore.inspect(fileURL) }.value
+        } else {
+            state = .missing
+        }
+        guard manualFeedbackAttemptID == attemptID, showPreview, exportFileURL == attemptFileURL,
+              !Task.isCancelled else { return }
+        let byteCount: Int
+        switch (state, kept) {
+        case (.missing, .some):
+            settings.recoverableExport = nil
+            errorMessage = Self.recoverableMissingMessage
+            return
+        case (.unreadable, .some):
+            errorMessage = RecoveryCopy.recoverableUnreadable
+            return
+        case (.notRegularFile, .some):
+            errorMessage = RecoveryCopy.recoverableDamaged
+            return
+        case (.regular(let count), .some(let kept)) where count == 0 || count != kept.byteCount:
+            errorMessage = RecoveryCopy.recoverableDamaged
+            return
+        case (.regular(0), nil):
+            errorMessage = RecoveryCopy.emptyFile
+            return
+        case (.missing, nil), (.unreadable, nil), (.notRegularFile, nil):
+            errorMessage = RecoveryCopy.unreadableFile
+            return
+        case (.regular(let count), _):
+            byteCount = count
+        }
+        // 重发保留的文件：总是发到当前设置的地址。与原发送时不同（或原发送地址未知）就先确认，用户点「确认发送」才发。
+        let change = sendAddressChange(for: fileURL)
+        if let confirmed {
+            // 带着确认来的：只有当前文件、保留记录、当前主备地址和确认的内容仍完全对应才发。
+            // 对不上就绝不发：又有新的变化就重新确认；已改回原地址、文件不再是保留的那份或确认作废，
+            // 就回到预览（地址行按当前设置显示），等用户重新点发送。确认「发往 B」不能当成点了「发往 A」。
+            guard change == confirmed else {
+                pendingAddressChange = change
+                return
+            }
+        } else if let change {
+            // 普通点击：只有地址没变时才直接发。
+            pendingAddressChange = change
+            return
+        }
+        pendingAddressChange = nil
         errorMessage = nil
+        // 发送没有成功时，按发送开始时的配置和摘要限时保留这份文件（只有主机名和总数）。
+        let configured: SendHosts
+        if case .valid(let hosts) = currentSendAddress {
+            configured = hosts
+        } else {
+            configured = SendHosts(primary: nil, backup: nil)
+        }
+        let recovery = RecoveryDraft(fileURL: fileURL, configured: configured,
+                                     sampleCount: sentSampleCount, byteCount: byteCount)
+        let attempts = AttemptRecorder()
+        sendingFileURL = fileURL
         var transportInvoked = false
         do {
-            let sender = manualSender ?? HTTPSender(endpoint: settings.endpoint,
-                                                    backupEndpoint: settings.backupEndpoint,
-                                                    authorizationHeader: settings.authorizationHeader)
-            let data = try await Task.detached(priority: .userInitiated) {
-                try Data(contentsOf: fileURL)
-            }.value
-            guard !data.isEmpty, !Task.isCancelled else { return }
+            let target = ManualSendTarget(endpoint: settings.endpoint, backupEndpoint: settings.backupEndpoint,
+                                          authorizationHeader: settings.authorizationHeader,
+                                          reportAttempt: { attempts.record($0) })
+            let sender = manualSenderFactory?(target) ?? manualSender
+                ?? HTTPSender(endpoint: target.endpoint, backupEndpoint: target.backupEndpoint,
+                              authorizationHeader: target.authorizationHeader,
+                              attemptObserver: target.reportAttempt)
+            try Task.checkCancellation()
             transportInvoked = true
-            let resultReceipt = try await sender.send(data)
+            let resultReceipt = try await sender.send(fileAt: fileURL)
             let date = Date()
             let receipt = resultReceipt.dated(at: date)
             settings.lastSendReceipt = receipt
             settings.lastSendAttempt = SendAttempt(date: date, origin: .manual,
                                                    outcome: .success(sampleCount: sentSampleCount, destination: receipt.destination))
+            // 已送达：这份文件不再需要恢复入口（文件本身留到下次导出或下次启动清理）。
+            if recoverableExport(for: fileURL) != nil {
+                settings.recoverableExport = nil
+            }
             guard manualFeedbackAttemptID == attemptID, !Task.isCancelled else { return }
             manualSendOutcome = ManualSendOutcome(
                 id: attemptID, result: .success(sampleCount: sentSampleCount, destination: receipt.destination)
             )
         } catch {
             let outcome = transportInvoked ? SendAttempt.Outcome(sendError: error) : nil
+            var fileKept = false
             if let outcome {
-                settings.lastSendAttempt = SendAttempt(date: Date(), origin: .manual, outcome: outcome)
+                let date = Date()
+                settings.lastSendAttempt = SendAttempt(date: date, origin: .manual, outcome: outcome)
+                // 真的发起过 POST 且没有成功：保留文件、提供重新打开的入口，不自动重发。预览关闭了也照样保留。
+                // 记下当时配置的主机和实际最后尝试的是哪一处；之前的未确认记录合并保留。
+                fileKept = keepForRecovery(recovery,
+                                           outcome: outcome == .deliveryUnconfirmed ? .deliveryUnconfirmed : .failure,
+                                           attempted: attempts.last, at: date)
             }
             guard manualFeedbackAttemptID == attemptID, !Task.isCancelled,
                   !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
             let result: ManualSendOutcome.Result = outcome == .deliveryUnconfirmed ? .deliveryUnconfirmed : .failure
-            manualSendOutcome = ManualSendOutcome(id: attemptID, result: result)
+            manualSendOutcome = ManualSendOutcome(id: attemptID, result: result, fileKept: fileKept)
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+/// 记下发送方报告的、实际最后尝试的是哪一处（主 / 备用）。
+private nonisolated final class AttemptRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _last: SendReceipt.Destination?
+
+    var last: SendReceipt.Destination? { lock.withLock { _last } }
+
+    func record(_ destination: SendReceipt.Destination) {
+        lock.withLock { _last = destination }
     }
 }
