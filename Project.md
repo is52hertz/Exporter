@@ -127,7 +127,7 @@ ExporterTests/                 单测（Swift Testing），查询走注入的假
 - 省略约定：对象可选键缺省不写；row 单元格仅在附加列缺测时为 `null`（定宽行）。
 - `profile`：个人特征（characteristics），无任何已授权项时整体省略。
 - 设置「样本包含 UUID」开启时，`columns` 末尾追加 `"uuid"`（接收端精确去重用；默认关）。
-- metrics 按 `HealthMetric.registered` 顺序、组内按 start 升序，输出确定性，单测锁定。
+- metrics 按 `HealthMetric.registered` 顺序、组内按 start 升序；开始时间相同的样本先按目录顺序、再按样本 UUID 排（关闭 UUID 输出也在内部这样排），同一批输入或同一页内行序和来源下标稳定，不承诺后台跨页全局有序。单测锁定。
 - 历史：v1（逐条对象数组）→ v2（分组紧凑行，commit `3db83a4`）→ v3（全量目录 + profile + extraColumns）。无线上接收端兼容包袱。
 
 ## 5. 已实现功能
