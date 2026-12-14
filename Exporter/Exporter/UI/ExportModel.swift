@@ -733,6 +733,19 @@ final class ExportModel {
         let dataEnd: Date?
     }
 
+    /// 摘要「数据范围」：全部样本的最早开始与最晚结束。最后开始的样本不一定最后结束
+    /// （跨夜睡眠后同晚又有心率），所以不能取末条样本的结束时间。没有样本时为 nil。
+    nonisolated static func dataSpan(of samples: [HealthSample]) -> (start: Date, end: Date)? {
+        guard let first = samples.first else { return nil }
+        var start = first.start
+        var end = first.end
+        for sample in samples.dropFirst() {
+            if sample.start < start { start = sample.start }
+            if sample.end > end { end = sample.end }
+        }
+        return (start, end)
+    }
+
     /// 预览片段最大字节数；之外的内容只进文件，避免超长 Text 卡死主线程布局。
     nonisolated private static let previewByteLimit = 64 * 1024
 
@@ -769,6 +782,7 @@ final class ExportModel {
             }
 
             let (snippet, truncated) = Self.makeSnippet(head: head, totalByteCount: byteCount)
+            let span = Self.dataSpan(of: samples)
             var counts: [(String, Int)] = []
             for group in document.groups {
                 counts.append((group.type, group.rows.count))
@@ -779,8 +793,8 @@ final class ExportModel {
                                   truncated: truncated,
                                   sampleCount: samples.count,
                                   metricCounts: counts.map { MetricCount(type: $0.0, count: $0.1) },
-                                  dataStart: samples.first?.start,
-                                  dataEnd: samples.last?.end)
+                                  dataStart: span?.start,
+                                  dataEnd: span?.end)
         }
         // 分离任务不继承取消：把调用方（读取任务）的取消转给它。
         return try await withTaskCancellationHandler {

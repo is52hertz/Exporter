@@ -63,7 +63,7 @@ nonisolated struct ExportDocument: Sendable {
     }
 
     /// 由归一化样本构建：按指标分组（HealthMetric.registered 顺序，未知类型按字母序殿后），
-    /// 组内保持传入顺序（fetch 已按 start 升序），来源去重并建索引。
+    /// 组内保持传入顺序（读取已按 HealthSample.exportOrder 排好），来源按首次出现去重并建索引。
     init(samples: [HealthSample],
          device: DeviceInfo,
          range: ExportRange,
